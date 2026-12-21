@@ -135,6 +135,7 @@ set(PUPPET_CORE_SOURCES
     src/rotation.cpp
     src/edge.cpp
     src/corner.cpp
+    src/joint.cpp
     src/position_input.cpp
 )
 
@@ -152,6 +153,7 @@ if(NOT BUILD_WEB)
             src/corner.cu
             src/edge.cu
             src/info.cu
+            src/joint.cu
             src/leaf_search.cu
             src/tablebase.cu
         )
@@ -285,6 +287,7 @@ if(BUILD_PYTHON)
             src/corner.cu
             src/edge.cu
             src/info.cu
+            src/joint.cu
             src/leaf_search.cu
             src/tablebase.cu
         )

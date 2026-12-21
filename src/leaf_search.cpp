@@ -11,6 +11,7 @@
 #include "cube.hpp"
 #include "duplicate_rotations.hpp"
 #include "edge.hpp"
+#include "joint.hpp"
 #include "rotation.hpp"
 #include "search.hpp"
 #include "settings.hpp"
@@ -25,32 +26,23 @@ namespace {
 constexpr int kNumPosBatchSize = 200;
 // sleep time between queue polls when there is no work
 constexpr auto kLeafPollInterval = std::chrono::microseconds(100);
+// the row cursor value marking an exhausted dfs level
+constexpr uint8_t kRowExhausted = 0xFF;
 
 
-void CpuLeafDFS (State state, uint8_t starting_depth, uint8_t cur_depth,
+void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_t cur_depth,
                  SharedLeafSolution& shared_leaf_solution, SharedLeafStates& shared_leaf_states,
                  uint64_t& num_positions) {
     const uint8_t tb_depth = Settings::GetTBDepth();
 
-    // rotations
-    // slots[i] is the next rotation to try at dfs level i (for i < idx it is the rotation done at level i + 1)
-    uint8_t slots[16] = {};
+    // per dfs level: the next row entry to try (kRowExhausted = the level is
+    // done), the rotation made at that level and the joint heuristic frame
+    // (restored for free on backtrack - no recomputation needed)
+    uint8_t next_entry[17] = {};
+    uint8_t done[16] = {};
+    joint::Frame frames[17];
+    frames[0] = frame;
     int8_t idx = 0;
-
-    // get helpful rotations
-    uint64_t full_corner_heuristic = corner::GetHeuristic(state.corner_pos, state.corner_orient);
-    uint8_t corner_heuristic = full_corner_heuristic;
-    constexpr uint64_t kRotationsMask = 0x555555555ULL;
-    uint64_t rotations = (full_corner_heuristic >> 8) & (full_corner_heuristic >> 9) & kRotationsMask;
-    if (2 + corner_heuristic + idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 9) & kRotationsMask;
-    }
-    if (1 + corner_heuristic + idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 8) & kRotationsMask;
-    }
-    rotations |= rotations << 1;
-    uint8_t rotation = slots[idx];
-    rotations |= (1ULL<<(2*rotation))-1;
 
     // the goal is to search further in the dfs (from the leaf position) and stop if an improvement to the best_depth is not possible any more
     // for each loop cycle it will look at a new position or undo the move it has done during the dfs
@@ -66,74 +58,71 @@ void CpuLeafDFS (State state, uint8_t starting_depth, uint8_t cur_depth,
             }
         }
 
-        rotation = std::countr_one(rotations) / 2;
-        slots[idx] = rotation+1;
-        rotations |= 3ULL << (2*rotation);
-
-        // the whole dfs is finished
-        if (idx == 0 && rotation >= kNumRot) {
-            break;
+        // not possible with the current tablebase: every state within
+        // tb_depth of solved is in the tablebase (and would have completed
+        // the search directly), so a state that did not complete needs at
+        // least tb_depth+1 more moves for any solution
+        if (tb_depth+1 + idx + starting_depth >= cur_depth) {
+            next_entry[idx] = kRowExhausted;
         }
 
-        bool rev = false;
         // no rotation left at this level -> undo the rotation done one level below
-        if (rotation >= kNumRot) {
-            slots[idx] = 0;
-            idx--;
-            rotation = GetRevRotation(slots[idx]-1);
-            rev = true;
-        }
-        else {
-            if (idx > 0) {
-                if (DuplicateRotations::IsDuplicate(slots[idx-1]-1, rotation)) {
-                    continue;
-                }
+        if (next_entry[idx] == kRowExhausted) {
+            // the whole dfs is finished
+            if (idx == 0) {
+                break;
             }
+            next_entry[idx] = 0;
+            idx--;
+            uint8_t back_rotation = GetRevRotation(done[idx]);
+            corner::Rotate(state.corner_slot, state.corner_sym, back_rotation);
+            edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
+            continue;
+        }
+
+        // the next child through the joint module's row (the legal rotations
+        // only, S' last): the entry provides the corner successor and the
+        // real rotation, the frame the joint heuristic
+        const uint32_t row_base = joint::row_index[state.corner_slot];
+        const uint32_t i = next_entry[idx];
+        const joint::RowEntry entry = joint::RowDecode(row_base, state.corner_sym, i);
+        next_entry[idx] = entry.conj == kNumRot-1 ? kRowExhausted : uint8_t(i + 1);
+        const uint8_t rotation = entry.std_rot;
+
+        if (idx > 0 && DuplicateRotations::IsDuplicate(done[idx-1], rotation)) {
+            continue;
         }
 
         // only edge rotation
         uint32_t prev_edge_pos = state.edge_pos;
         uint16_t prev_edge_orient = state.edge_orient;
         uint8_t prev_edge_sym = state.edge_sym;
+        uint32_t prev_corner_slot = state.corner_slot;
+        uint8_t prev_corner_sym = state.corner_sym;
         edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
-        // next corner heuristic
-        uint8_t max_heuristic = corner_heuristic + ((full_corner_heuristic >> (8 + 2*rotation)) & 3) - 1;
-        if (!rev && max_heuristic < 14) {
-            // edge heuristic
-            max_heuristic = std::max(max_heuristic, edge::GetHeuristic(state.edge_pos, state.edge_orient));
-            if (max_heuristic + idx + 1 + starting_depth >= cur_depth) {
-                state.edge_pos = prev_edge_pos;
-                state.edge_orient = prev_edge_orient;
-                state.edge_sym = prev_edge_sym;
-                num_positions++;
-                continue;
-            }
-        }
-        corner::Rotate(state.corner_pos, state.corner_orient, rotation);
+        state.corner_slot = entry.slot;
+        state.corner_sym = entry.sym;
 
-        if (!rev) {
-            slots[idx] = rotation+1;
-            idx++;
-            num_positions++;
-        }
+        // the joint heuristic of the child (recovered from this node's frame)
+        joint::Frame child_frame;
+        joint::FrameUpdate(frames[idx], child_frame, entry.demo_rot, entry.slot, entry.sym);
+        uint8_t max_heuristic = joint::MaxHeuristic(child_frame);
+        num_positions++;
 
-        // get helpful rotations
-        full_corner_heuristic = corner::GetHeuristic(state.corner_pos, state.corner_orient);
-        corner_heuristic = full_corner_heuristic;
-        rotations = (full_corner_heuristic >> 8) & (full_corner_heuristic >> 9) & kRotationsMask;
-        if (2 + corner_heuristic + idx + starting_depth >= cur_depth) {
-            rotations |= (full_corner_heuristic >> 9) & kRotationsMask;
-        }
-        if (1 + corner_heuristic + idx + starting_depth >= cur_depth) {
-            rotations |= (full_corner_heuristic >> 8) & kRotationsMask;
-        }
-        rotations |= rotations << 1;
-        rotation = slots[idx];
-        rotations |= (1ULL<<(2*rotation))-1;
-
-        if (rev) {
+        if (max_heuristic + idx + 1 + starting_depth >= cur_depth) {
+            // not possible to solve the next state with the current depth
+            state.edge_pos = prev_edge_pos;
+            state.edge_orient = prev_edge_orient;
+            state.edge_sym = prev_edge_sym;
+            state.corner_slot = prev_corner_slot;
+            state.corner_sym = prev_corner_sym;
             continue;
         }
+
+        done[idx] = rotation;
+        idx++;
+        frames[idx] = child_frame;
+        next_entry[idx] = 0;
 
         // in tablebase -> found a solution
         if (max_heuristic <= tb_depth && tablebase::Contains(state)) {
@@ -157,18 +146,12 @@ void CpuLeafDFS (State state, uint8_t starting_depth, uint8_t cur_depth,
                     if (idx == -1) {
                         break;
                     }
-                    uint8_t back_rotation = GetRevRotation(slots[idx]-1);
-                    corner::Rotate(state.corner_pos, state.corner_orient, back_rotation);
+                    uint8_t back_rotation = GetRevRotation(done[idx]);
+                    corner::Rotate(state.corner_slot, state.corner_sym, back_rotation);
                     edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
                 }
             }
             break;
-        }
-
-        // not possible with the current tablebase
-        if (tb_depth+1 + idx + starting_depth >= cur_depth) {
-            rotations |= (1ULL<<(2*kNumRot))-1;
-            slots[idx] = kNumRot;
         }
     }
 }
@@ -209,11 +192,11 @@ void CpuLeafManager (SharedSearch& shared_search, SharedLeafStates& shared_leaf_
             }
 
             if (local_buffer) {
-                for (const auto& [state, starting_depth] : *local_buffer) {
+                for (const SearchNode& node : *local_buffer) {
                     if (shared_leaf_solution.finished.load(std::memory_order_acquire)) {
                         break;
                     }
-                    CpuLeafDFS(state, starting_depth, solution_depth, shared_leaf_solution, shared_leaf_states, local_leaf_cnt);
+                    CpuLeafDFS(node.state, node.frame, node.depth, solution_depth, shared_leaf_solution, shared_leaf_states, local_leaf_cnt);
                 }
                 continue;
             }

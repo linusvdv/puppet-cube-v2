@@ -23,26 +23,26 @@ void MultithreadRandomPosition(std::vector<State>& random_positions, std::vector
         for (int j = 0; j < Settings::GetScramblingDepth(); j++) {
             uint8_t rotation = dist(gen);
 
-            uint64_t corner_heuristic = corner::GetHeuristic(local_state.corner_pos, local_state.corner_orient);
+            uint64_t corner_heuristic = corner::GetHeuristic(local_state.corner_slot, local_state.corner_sym);
             if (((corner_heuristic >> (8+2*rotation)) & 3) == 3) { // illegal rotation
                 continue;
             }
 
             scramble.push_back(rotation);
-            corner::Rotate(local_state.corner_pos, local_state.corner_orient, rotation);
+            corner::Rotate(local_state.corner_slot, local_state.corner_sym, rotation);
             edge::Rotate(local_state.edge_pos, local_state.edge_sym, local_state.edge_orient, rotation);
         }
 
-        while (uint8_t(corner::GetHeuristic(local_state.corner_pos, local_state.corner_orient)) < Settings::GetMinCornerHeuristic()) {
+        while (uint8_t(corner::GetHeuristic(local_state.corner_slot, local_state.corner_sym)) < Settings::GetMinCornerHeuristic()) {
             uint8_t rotation = dist(gen);
 
-            uint64_t corner_heuristic = corner::GetHeuristic(local_state.corner_pos, local_state.corner_orient);
+            uint64_t corner_heuristic = corner::GetHeuristic(local_state.corner_slot, local_state.corner_sym);
             if (((corner_heuristic >> (8+2*rotation)) & 3) == 3) { // illegal rotation
                 continue;
             }
 
             scramble.push_back(rotation);
-            corner::Rotate(local_state.corner_pos, local_state.corner_orient, rotation);
+            corner::Rotate(local_state.corner_slot, local_state.corner_sym, rotation);
             edge::Rotate(local_state.edge_pos, local_state.edge_sym, local_state.edge_orient, rotation);
         }
 

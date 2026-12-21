@@ -5,13 +5,17 @@
 #include "rotation.hpp"
 
 namespace corner{
-extern std::vector<std::array<uint16_t, kNumRot>> position_change;
-extern std::vector<std::array<uint16_t, kNumRot>> orientation_change;
-extern std::vector<std::array<uint64_t, kNumOrient>> heuristic;
+extern std::vector<std::array<uint32_t, kNumRot>> slot_move;
+extern std::vector<std::array<uint32_t, kNumSym>> slot_image;
+extern std::vector<uint64_t> word;
+extern std::vector<uint8_t> conj_rot;
+extern std::vector<uint8_t> sym_change;
 
-__constant__ uint16_t* d_position_change = nullptr;
-__constant__ uint16_t* d_orientation_change = nullptr;
-__constant__ uint64_t* d_heuristic = nullptr;
+__constant__ uint32_t* d_slot_move = nullptr;
+__constant__ uint32_t* d_slot_image = nullptr;
+__constant__ uint64_t* d_word = nullptr;
+__constant__ uint8_t* d_conj_rot = nullptr;
+__constant__ uint8_t* d_sym_change = nullptr;
 
 
 void UploadPrecomputationToDevice() {
@@ -20,9 +24,11 @@ void UploadPrecomputationToDevice() {
         cudaSetDevice(i);
 
         // corner precomputation
-        UploadToDeviceSymbol(position_change, d_position_change);
-        UploadToDeviceSymbol(orientation_change, d_orientation_change);
-        UploadToDeviceSymbol(heuristic, d_heuristic);
+        UploadToDeviceSymbol(slot_move, d_slot_move);
+        UploadToDeviceSymbol(slot_image, d_slot_image);
+        UploadToDeviceSymbol(word, d_word);
+        UploadToDeviceSymbol(conj_rot, d_conj_rot);
+        UploadToDeviceSymbol(sym_change, d_sym_change);
     }
 }
 }

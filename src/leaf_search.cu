@@ -19,6 +19,8 @@
 #include "duplicate_rotations.cuh"
 #include "edge.cuh"
 #include "edge.hpp"
+#include "joint.cuh"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "rotation.hpp"
 #include "leaf_search_rotations.cuh"
@@ -58,10 +60,11 @@ __device__ inline void DRevRotation(uint8_t& rotation) {
 
 
 __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
-                                  State* d_states,
-                                  RegRotations* d_reg_rotations,
-                                  DeviceSolution* d_device_solution,
-                                  uint64_t* d_num_position_threads) {
+                                   State* d_states,
+                                   joint::Frame* d_frames,
+                                   RegRotations* d_reg_rotations,
+                                   DeviceSolution* d_device_solution,
+                                   uint64_t* d_num_position_threads) {
     // get current leaf thread idx
     uint32_t index = threadIdx.x + (blockIdx.x * blockDim.x);
     if (index >= num_gpu_threads) {
@@ -84,6 +87,11 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
         return;
     }
 
+    // the joint heuristic frame (a pure function of the state - two paths
+    // reaching the same state have the same frame, so it survives the
+    // save/restore between kernel launches)
+    joint::Frame frame = d_frames[index];
+
     // general information
     uint16_t num_position_thread = 0;
 
@@ -92,101 +100,100 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
     // rotations
     RegRotations reg_rotations = d_reg_rotations[index];
 
-    // get helpful rotations
-    uint64_t full_corner_heuristic = corner::DGetHeuristic(state.corner_pos, state.corner_orient);
-    uint8_t corner_heuristic = full_corner_heuristic;
-    constexpr uint64_t kRotationsMask = 0x555555555ULL;
-    uint64_t rotations = (full_corner_heuristic >> 8) & (full_corner_heuristic >> 9) & kRotationsMask;
-    if (2 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 9) & kRotationsMask;
-    }
-    if (1 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 8) & kRotationsMask;
-    }
-    rotations |= rotations << 1;
-    uint8_t rotation = RotationsAt(reg_rotations);
-    rotations |= (1ULL<<(2*rotation))-1;
-
-
     // make a constant number of positions during each kernel function call
     constexpr int kNumPosBatchSize = 200;
     for (int cur_pos_batch = 0; cur_pos_batch < kNumPosBatchSize; cur_pos_batch++) {
         // the goal is to search further in the dfs (from the leaf position) and stop if an improvement to the best_depth is not possible any more
-        // for each loop cycle it will look at a new position or undo the move it has done during the dfs.
-        // the search is structured in a way that the current moment of the search can be saved to global memory and the kernel stops.
+        // for each loop cycle it will look at a new position or undo the move it has done during the dfs
+        // the search is structured in a way that the current moment of the search can be saved to global memory and the kernel stops
         // at the next kernel start the search will continue from the previous search
         // this cube is now during a search phase with the starting position of leaf_thread_idx
         // the state is the current position of the search after all rotations from the leaf starting position
 
-        rotation = cuda::std::countr_one(rotations) / 2;
-        RotationsSet(reg_rotations, rotation+1);
-        rotations |= 3ULL << (2*rotation);
+        // not possible with the current tablebase: every state within
+        // tb_depth of solved is in the tablebase (and would have completed
+        // the search directly), so a state that did not complete needs at
+        // least tb_depth+1 more moves for any solution
+        if (tb_depth+1 + reg_rotations.idx + starting_depth >= cur_depth) {
+            EntriesSet(reg_rotations, uint8_t(kNumRot));
+        }
 
+        // the work split boundary of this thread
+        const uint8_t cursor = EntriesAt(reg_rotations);
         if (reg_rotations.idx < reg_rotations.finish_idx ||
-            (reg_rotations.idx == reg_rotations.finish_idx && rotation >= reg_rotations.finish_rot)) {
+            (reg_rotations.idx == reg_rotations.finish_idx && cursor >= reg_rotations.finish_entry)) {
             break;
         }
 
-        bool rev = false;
-        if (rotation >= kNumRot) {
-            RotationsSet(reg_rotations, 0);
+        // no rotation left at this level -> undo the rotation done one level below
+        // (the frame is recovered backwards: the parent's exact values from
+        // the child's and the residue at the restored parent state)
+        if (cursor >= kNumRot) {
+            // the whole dfs is finished
+            if (reg_rotations.idx == 0) {
+                break;
+            }
+            EntriesSet(reg_rotations, 0);
             reg_rotations.idx--;
-            rotation = RotationsAt(reg_rotations)-1;
-            DRevRotation(rotation);
-            rev = true;
+            uint8_t back_rotation = RotationsAt(reg_rotations)-1;
+            DRevRotation(back_rotation);
+            corner::DRotate(state.corner_slot, state.corner_sym, back_rotation);
+            edge::DRotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
+            joint::DFrameRevert(frame, frame, joint::kDRotStdToNew[back_rotation],
+                                state.corner_slot, state.corner_sym);
+            continue;
         }
-        else {
-            if (reg_rotations.idx > 0) {
-                if (IsDuplicateRotation(RotationsAtPrev(reg_rotations)-1, rotation, duplicate_rotations_sharedmem)) {
-                    continue;
-                }
+
+        // the next child through the joint module's row (the legal rotations
+        // only, S' last): the entry provides the corner successor and the
+        // real rotation, the frame the joint heuristic
+        const uint32_t row_base = joint::d_row_index[state.corner_slot];
+        const joint::DRowEntry entry = joint::DRowDecode(row_base, state.corner_sym, cursor);
+        EntriesSet(reg_rotations, entry.conj == kNumRot-1 ? kNumRot : uint8_t(cursor + 1));
+        const uint8_t rotation = entry.std_rot;
+
+        if (reg_rotations.idx > 0) {
+            if (IsDuplicateRotation(RotationsAtPrev(reg_rotations)-1, rotation, duplicate_rotations_sharedmem)) {
+                continue;
             }
         }
+
         // only edge rotation
         uint32_t prev_edge_pos = state.edge_pos;
         uint16_t prev_edge_orient = state.edge_orient;
         uint8_t prev_edge_sym = state.edge_sym;
+        uint32_t prev_corner_slot = state.corner_slot;
+        uint8_t prev_corner_sym = state.corner_sym;
         edge::DRotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
-        // next corner heuristic
-        uint8_t max_heuristic = corner_heuristic + ((full_corner_heuristic >> (8 + 2*rotation)) & 3) - 1;
-        if (!rev && max_heuristic < 14) {
-            // edge heuristic
-            max_heuristic = max(max_heuristic, edge::DGetHeuristic(state.edge_pos, state.edge_orient));
-            // not working
-            if (max_heuristic + reg_rotations.idx + 1 + starting_depth >= cur_depth) {
-                state.edge_pos = prev_edge_pos;
-                state.edge_orient = prev_edge_orient;
-                state.edge_sym = prev_edge_sym;
-                num_position_thread++;
-                continue;
-            }
-        }
-        corner::DRotate(state.corner_pos, state.corner_orient, rotation);
+        state.corner_slot = entry.slot;
+        state.corner_sym = entry.sym;
 
-        if (!rev) {
-            RotationsSet(reg_rotations, rotation+1);
-            reg_rotations.idx++;
-            num_position_thread++;
+        // the joint heuristic of the child (recovered from this node's frame)
+        joint::Frame child_frame;
+        joint::DFrameUpdate(frame, child_frame, entry.demo_rot, entry.slot, entry.sym);
+        uint8_t max_heuristic = 0;
+        #pragma unroll
+        for (int j = 0; j < joint::kNumProbes; j++) {
+            max_heuristic = max(max_heuristic, child_frame.value[j]);
         }
+        num_position_thread++;
 
-        // get helpful rotations
-        full_corner_heuristic = corner::DGetHeuristic(state.corner_pos, state.corner_orient);
-        corner_heuristic = full_corner_heuristic;
-        rotations = (full_corner_heuristic >> 8) & (full_corner_heuristic >> 9) & kRotationsMask;
-        if (2 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-            rotations |= (full_corner_heuristic >> 9) & kRotationsMask;
-        }
-        if (1 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-            rotations |= (full_corner_heuristic >> 8) & kRotationsMask;
-        }
-        rotations |= rotations << 1;
-        rotation = RotationsAt(reg_rotations);
-        rotations |= (1ULL<<(2*rotation))-1;
-
-        if (rev) {
+        if (max_heuristic + reg_rotations.idx + 1 + starting_depth >= cur_depth) {
+            // not possible to solve the next state with the current depth
+            state.edge_pos = prev_edge_pos;
+            state.edge_orient = prev_edge_orient;
+            state.edge_sym = prev_edge_sym;
+            state.corner_slot = prev_corner_slot;
+            state.corner_sym = prev_corner_sym;
             continue;
         }
 
+        RotationsSet(reg_rotations, rotation+1);
+        reg_rotations.idx++;
+        EntriesSet(reg_rotations, 0);
+        frame = child_frame;
+
+        // in tablebase -> found a solution
         if (max_heuristic <= tb_depth && tablebase::DContains(state)) {
             bool cur_found_solution = bool(atomicCAS(&d_device_solution->flag, int(false), int(true)));
             if (!cur_found_solution) { // first solution
@@ -194,12 +201,6 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
                 d_device_solution->state = state;
             }
             break;
-        }
-
-        // not possible with the current tablebase
-        if (tb_depth+1 + reg_rotations.idx + starting_depth >= cur_depth) {
-            rotations |= (1ULL<<(2*kNumRot))-1;
-            RotationsSet(reg_rotations, (uint8_t)(kNumRot));
         }
     }
 
@@ -211,14 +212,16 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
 
     // state
     d_states[index] = state;
+    d_frames[index] = frame;
 }
 
 
-__global__ void GetNewStates(std::pair<State, uint8_t>* d_position_queue, const int32_t* d_pos_queue_idx, const int32_t* d_pos_queue_num_elements, int32_t* atomic_offset_idx,
+__global__ void GetNewStates(SearchNode* d_position_queue, const int32_t* d_pos_queue_idx, const int32_t* d_pos_queue_num_elements, int32_t* atomic_offset_idx,
                              int32_t* d_free_splitmix_idx,
                              bool* d_possible_splitmix_idx,
                              uint8_t* d_starting_depths,
                              State* d_states,
+                             joint::Frame* d_frames,
                              RegRotations* d_reg_rotations) {
     uint32_t index = threadIdx.x + (blockIdx.x * blockDim.x);
     if (index >= num_gpu_threads) {
@@ -228,9 +231,9 @@ __global__ void GetNewStates(std::pair<State, uint8_t>* d_position_queue, const 
     // still has stuff to do
     RegRotations reg_rotations = d_reg_rotations[index];
     if (d_states[index].edge_pos != (uint32_t)-1) {
-        uint8_t rotation = RotationsAt(reg_rotations);
+        const uint8_t cursor = EntriesAt(reg_rotations);
         if (reg_rotations.idx > reg_rotations.finish_idx ||
-                (reg_rotations.idx == reg_rotations.finish_idx && rotation < reg_rotations.finish_rot)) {
+                (reg_rotations.idx == reg_rotations.finish_idx && cursor < reg_rotations.finish_entry)) {
             d_possible_splitmix_idx[index] = true;
             return;
         }
@@ -249,14 +252,17 @@ __global__ void GetNewStates(std::pair<State, uint8_t>* d_position_queue, const 
     // add new position
     reg_rotations.d1 = 0;
     reg_rotations.d2 = 0;
+    reg_rotations.e1 = 0;
+    reg_rotations.e2 = 0;
     reg_rotations.idx = 0;
     reg_rotations.finish_idx = 0;
-    reg_rotations.finish_rot = kNumRot;
+    reg_rotations.finish_entry = kNumRot;
     d_reg_rotations[index] = reg_rotations;
     int32_t pos_queue_idx = (*d_pos_queue_idx + current_offset_idx) % num_gpu_threads;
-    State reg_state = d_position_queue[pos_queue_idx].first;
-    d_states[index] = reg_state;
-    d_starting_depths[index] = d_position_queue[pos_queue_idx].second;
+    SearchNode reg_node = d_position_queue[pos_queue_idx];
+    d_states[index] = reg_node.state;
+    d_frames[index] = reg_node.frame;
+    d_starting_depths[index] = reg_node.depth;
 }
 
 
@@ -274,7 +280,7 @@ __global__ void PostGetNewStates (int32_t* d_pos_queue_idx, int32_t* d_pos_queue
 }
 
 
-__global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, uint8_t* d_starting_depths, bool* d_possible_splitmix_idx, int32_t* d_free_splitmix_idx, int32_t* d_num_reg_states, int32_t* d_atomic_splitmix) {
+__global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, joint::Frame* d_frames, uint8_t* d_starting_depths, bool* d_possible_splitmix_idx, int32_t* d_free_splitmix_idx, int32_t* d_num_reg_states, int32_t* d_atomic_splitmix) {
     uint32_t index = threadIdx.x + (blockIdx.x * blockDim.x);
     if (index >= num_gpu_threads) {
         return;
@@ -289,6 +295,7 @@ __global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, u
     if (state_start.edge_pos == (uint32_t)-1) {
         return;
     }
+    joint::Frame frame_start = d_frames[index];
 
     RegRotations reg_rotations = d_reg_rotations[index];
     // don't split if the current position is at the moment during rotations
@@ -298,77 +305,78 @@ __global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, u
 
     uint8_t starting_depth = d_starting_depths[index];
 
-    // get to the position where you should split
+    // get to the position where you should split (the frame is recovered
+    // backwards alongside the state)
     while (true) {
-        RotationsSet(reg_rotations, 0);
+        EntriesSet(reg_rotations, 0);
         reg_rotations.idx--;
-        uint8_t cur_rotation = RotationsAt(reg_rotations)-1;
         // stop earlier if going inside is already finished
-        if (reg_rotations.idx <= reg_rotations.finish_idx && cur_rotation+1 >= reg_rotations.finish_rot) {
+        if (reg_rotations.idx <= reg_rotations.finish_idx && EntriesAt(reg_rotations) >= reg_rotations.finish_entry) {
             d_reg_rotations[index].finish_idx++;
-            d_reg_rotations[index].finish_rot = kNumRot;
+            d_reg_rotations[index].finish_entry = kNumRot;
             return;
         }
         // reverse rotation
+        uint8_t cur_rotation = RotationsAt(reg_rotations)-1;
         DRevRotation(cur_rotation);
-        corner::DRotate(state_start.corner_pos, state_start.corner_orient, cur_rotation);
+        corner::DRotate(state_start.corner_slot, state_start.corner_sym, cur_rotation);
         edge::DRotate(state_start.edge_pos, state_start.edge_sym, state_start.edge_orient, cur_rotation);
+        joint::DFrameRevert(frame_start, frame_start, joint::kDRotStdToNew[cur_rotation],
+                            state_start.corner_slot, state_start.corner_sym);
 
         if (reg_rotations.idx <= reg_rotations.finish_idx) {
             break;
         }
     }
 
-    // useful rotations
-    uint64_t full_corner_heuristic = corner::DGetHeuristic(state_start.corner_pos, state_start.corner_orient);
-    uint8_t corner_heuristic = full_corner_heuristic;
-    constexpr uint64_t kRotationsMask = 0x555555555ULL;
-    uint64_t rotations = (full_corner_heuristic >> 8) & (full_corner_heuristic >> 9) & kRotationsMask;
-    if (2 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 9) & kRotationsMask;
+    // the remaining row entries at the split level
+    const uint32_t row_base = joint::d_row_index[state_start.corner_slot];
+    uint32_t num_entries_left = 0;
+    for (uint32_t k = EntriesAt(reg_rotations); k < kNumRot; k++) {
+        const joint::DRowEntry e = joint::DRowDecode(row_base, state_start.corner_sym, k);
+        num_entries_left++;
+        if (e.conj == kNumRot-1) {
+            break;
+        }
     }
-    if (1 + corner_heuristic + reg_rotations.idx + starting_depth >= cur_depth) {
-        rotations |= (full_corner_heuristic >> 8) & kRotationsMask;
-    }
-    rotations |= rotations << 1;
-    uint8_t rotation = RotationsAt(reg_rotations);
-    rotations |= (1ULL<<(2*rotation))-1;
 
     // atomic check
-    uint32_t num_rotations_left = kNumRot - (cuda::std::popcount(rotations) / 2);
-    uint32_t atomic_splitmix = atomicAdd(d_atomic_splitmix, num_rotations_left);
-    if (*d_num_reg_states + atomic_splitmix + num_rotations_left > num_gpu_threads) {
+    uint32_t atomic_splitmix = atomicAdd(d_atomic_splitmix, num_entries_left);
+    if (*d_num_reg_states + atomic_splitmix + num_entries_left > num_gpu_threads) {
         return;
     }
 
     // increase for standard value
     d_reg_rotations[index].finish_idx++;
-    d_reg_rotations[index].finish_rot = kNumRot;
+    d_reg_rotations[index].finish_entry = kNumRot;
 
-    // do the splitmix
-    while (true) {
-        rotation = cuda::std::countr_one(rotations) / 2;
-        if (rotation >= kNumRot) {
-            break;
-        }
+    // do the splitmix: every remaining row entry at the split level becomes
+    // the subtree of one idle thread
+    for (uint32_t k = EntriesAt(reg_rotations); k < kNumRot; k++) {
+        const joint::DRowEntry e = joint::DRowDecode(row_base, state_start.corner_sym, k);
         int32_t splitmix_idx = d_free_splitmix_idx[atomic_splitmix++];
-        RotationsSet(reg_rotations, rotation);
-        reg_rotations.finish_rot = rotation+1;
+        RotationsSet(reg_rotations, uint8_t(e.std_rot+1));
+        EntriesSet(reg_rotations, uint8_t(k));
+        reg_rotations.finish_idx = reg_rotations.idx;
+        reg_rotations.finish_entry = uint8_t(k+1);
         d_reg_rotations[splitmix_idx] = reg_rotations;
         d_state[splitmix_idx] = state_start;
-        d_starting_depths[splitmix_idx] = d_starting_depths[index];
-        rotations |= 3ULL << (2*rotation);
+        d_frames[splitmix_idx] = frame_start;
+        d_starting_depths[splitmix_idx] = starting_depth;
+        if (e.conj == kNumRot-1) {
+            break;
+        }
     }
 }
 
 
 // device memory only
-__global__ void MemInitialization(RegRotations* d_reg_rotations, State* d_state, uint8_t* d_starting_depths,
+__global__ void MemInitialization(RegRotations* d_reg_rotations, State* d_state, joint::Frame* d_frames, uint8_t* d_starting_depths,
         DeviceSolution* d_device_solution, uint64_t* d_num_position_threads, int32_t* d_atomic_offset_idx,
         int32_t* d_num_reg_states, int32_t* d_free_splitmix_idx,
         bool* d_possible_splitmix_idx, int32_t* d_atomic_splitmix,
         int32_t* d_pos_queue_idx, int32_t* d_pos_queue_num_elements,
-        std::pair<State, uint8_t>* d_position_queue) {
+        SearchNode* d_position_queue) {
     // get current leaf thread idx
     uint32_t index = threadIdx.x + (blockIdx.x * blockDim.x);
     if (index >= num_gpu_threads) {
@@ -386,12 +394,12 @@ __global__ void MemInitialization(RegRotations* d_reg_rotations, State* d_state,
 
     d_reg_rotations[index] = kDefaultRegRotations;
     d_state[index] = kNonLegalState;
+    d_frames[index] = joint::Frame{};
     d_starting_depths[index] = -1;
     d_num_position_threads[index] = 0;
     d_free_splitmix_idx[index] = 0;
     d_possible_splitmix_idx[index] = false;
-    d_position_queue[index].first = kNonLegalState;
-    d_position_queue[index].second = -1;
+    d_position_queue[index] = SearchNode{kNonLegalState, joint::Frame{}, uint8_t(-1)};
 }
 
 
@@ -418,10 +426,10 @@ void CudaConstMemChangeCurDepth (uint8_t depth) {
 
 void UploadBatchesToDevice (SharedLeafStates& shared_leaf_states,
         LocalBuffer& local_buffer, size_t& local_buffer_idx,
-        std::vector<std::pair<State, uint8_t>>& position_queue,
+        std::vector<SearchNode>& position_queue,
         int32_t& pos_queue_idx, int32_t& pos_queue_num_elements,
         int32_t*& d_pos_queue_idx, int32_t*& d_pos_queue_num_elements,
-        std::pair<State, uint8_t>* d_position_queue, const cudaStream_t& cuda_stream) {
+        SearchNode* d_position_queue, const cudaStream_t& cuda_stream) {
 
     int new_num_elements = 0;
     while (pos_queue_num_elements + new_num_elements < Settings::GetNumGPUThreads()) {
@@ -461,7 +469,7 @@ void UploadBatchesToDevice (SharedLeafStates& shared_leaf_states,
         int copy_num_elements = Settings::GetNumGPUThreads() - ((pos_queue_idx + pos_queue_num_elements) % Settings::GetNumGPUThreads());
         cudaError_t err = cudaMemcpyAsync(d_position_queue + ((pos_queue_idx + pos_queue_num_elements) % Settings::GetNumGPUThreads()),
                         position_queue.data() + ((pos_queue_idx + pos_queue_num_elements) % Settings::GetNumGPUThreads()),
-                        sizeof(std::pair<State, uint8_t>)*copy_num_elements, cudaMemcpyHostToDevice, cuda_stream);
+                        sizeof(SearchNode)*copy_num_elements, cudaMemcpyHostToDevice, cuda_stream);
         pos_queue_num_elements += copy_num_elements;
         new_num_elements -= copy_num_elements;
         if (err != cudaSuccess) {
@@ -473,7 +481,7 @@ void UploadBatchesToDevice (SharedLeafStates& shared_leaf_states,
     int copy_num_elements = new_num_elements;
     cudaError_t err = cudaMemcpyAsync(d_position_queue + ((pos_queue_idx + pos_queue_num_elements) % Settings::GetNumGPUThreads()),
                     position_queue.data() + ((pos_queue_idx + pos_queue_num_elements) % Settings::GetNumGPUThreads()),
-                    sizeof(std::pair<State, uint8_t>)*copy_num_elements, cudaMemcpyHostToDevice, cuda_stream);
+                    sizeof(SearchNode)*copy_num_elements, cudaMemcpyHostToDevice, cuda_stream);
     pos_queue_num_elements += copy_num_elements;
     new_num_elements -= copy_num_elements;
     if (err != cudaSuccess) {
@@ -490,6 +498,7 @@ void DeviceLeafManager (int gpu_idx, SharedSearch& shared_search, SharedLeafStat
         size_t& grid_dim,
         RegRotations* d_reg_rotations,
         State* d_states,
+        joint::Frame* d_frames,
         uint8_t* d_starting_depths,
         int32_t* d_atomic_offset_idx,
         int32_t* d_free_splitmix_idx,
@@ -504,8 +513,8 @@ void DeviceLeafManager (int gpu_idx, SharedSearch& shared_search, SharedLeafStat
         int32_t* d_pos_queue_idx,
         int32_t& pos_queue_num_elements,
         int32_t* d_pos_queue_num_elements,
-        std::vector<std::pair<State, uint8_t>>& position_queue,
-        std::pair<State, uint8_t>* d_position_queue,
+        std::vector<SearchNode>& position_queue,
+        SearchNode* d_position_queue,
         uint64_t* d_total_num_position_threads,
         void* d_temp,
         size_t& num_temp_bytes) {
@@ -525,27 +534,27 @@ void DeviceLeafManager (int gpu_idx, SharedSearch& shared_search, SharedLeafStat
         }
 
         // resetting everything
-        MemInitialization<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_reg_rotations, d_states, d_starting_depths, d_device_solution, d_num_position_threads, d_atomic_offset_idx, d_num_reg_states, d_free_splitmix_idx, d_possible_splitmix_idx, d_atomic_splitmix, d_pos_queue_idx, d_pos_queue_num_elements, d_position_queue);
+        MemInitialization<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_reg_rotations, d_states, d_frames, d_starting_depths, d_device_solution, d_num_position_threads, d_atomic_offset_idx, d_num_reg_states, d_free_splitmix_idx, d_possible_splitmix_idx, d_atomic_splitmix, d_pos_queue_idx, d_pos_queue_num_elements, d_position_queue);
         num_reg_states = 0;
         pos_queue_idx = 0;
         pos_queue_num_elements = 0;
         device_solution = DeviceSolution();
-        std::fill(position_queue.begin(), position_queue.end(), std::make_pair(kNonLegalState, uint8_t(-1)));
+        std::fill(position_queue.begin(), position_queue.end(), SearchNode{kNonLegalState, joint::Frame{}, uint8_t(-1)});
 
         // local buffer
-        LocalBuffer local_buffer = std::make_shared<std::vector<std::pair<State, uint8_t>>>();;
+        LocalBuffer local_buffer = std::make_shared<std::vector<SearchNode>>();;
         size_t local_buffer_idx = 0;
 
         while (local_buffer_idx != local_buffer->size() || pos_queue_num_elements != 0 || !shared_leaf_states.finished_depth.load() || num_reg_states != 0) {
-            GetNewStates<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_position_queue, d_pos_queue_idx, d_pos_queue_num_elements, d_atomic_offset_idx, d_free_splitmix_idx, d_possible_splitmix_idx, d_starting_depths, d_states, d_reg_rotations);
+            GetNewStates<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_position_queue, d_pos_queue_idx, d_pos_queue_num_elements, d_atomic_offset_idx, d_free_splitmix_idx, d_possible_splitmix_idx, d_starting_depths, d_states, d_frames, d_reg_rotations);
             PostGetNewStates<<<1, 1, 0, cuda_stream>>>(d_pos_queue_idx, d_pos_queue_num_elements, d_atomic_offset_idx, d_num_reg_states, d_atomic_splitmix);
-            SplitMixStates<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_reg_rotations, d_states, d_starting_depths, d_possible_splitmix_idx, d_free_splitmix_idx, d_num_reg_states, d_atomic_splitmix);
+            SplitMixStates<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_reg_rotations, d_states, d_frames, d_starting_depths, d_possible_splitmix_idx, d_free_splitmix_idx, d_num_reg_states, d_atomic_splitmix);
             MemcpyFromDeviceStream(pos_queue_idx, d_pos_queue_idx, cuda_stream);
             MemcpyFromDeviceStream(pos_queue_num_elements, d_pos_queue_num_elements, cuda_stream);
             MemcpyFromDeviceStream(device_solution, d_device_solution, cuda_stream);
             MemcpyFromDeviceStream(num_reg_states, d_num_reg_states, cuda_stream);
             cudaStreamSynchronize(cuda_stream);
-            DeviceLeafSearch<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_starting_depths, d_states, d_reg_rotations, d_device_solution, d_num_position_threads);
+            DeviceLeafSearch<<<grid_dim, kBlockDim, 0, cuda_stream>>>(d_starting_depths, d_states, d_frames, d_reg_rotations, d_device_solution, d_num_position_threads);
             UploadBatchesToDevice(shared_leaf_states, local_buffer, local_buffer_idx, position_queue, pos_queue_idx, pos_queue_num_elements, d_pos_queue_idx, d_pos_queue_num_elements, d_position_queue, cuda_stream);
             if (shared_leaf_solution.finished.load(std::memory_order_acquire)) {
                 break;
@@ -578,7 +587,7 @@ void DeviceLeafManager (int gpu_idx, SharedSearch& shared_search, SharedLeafStat
                         break;
                     }
                     uint8_t rotation = GetRevRotation(RotationsAt(reg_rotations)-1);
-                    corner::Rotate(state.corner_pos, state.corner_orient, rotation);
+                    corner::Rotate(state.corner_slot, state.corner_sym, rotation);
                     edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
                 }
             }
@@ -616,6 +625,8 @@ void DeviceLeafManagerInit (int gpu_idx, SharedSearch& shared_search,
     MallocOnDeviceStream(d_reg_rotations, Settings::GetNumGPUThreads(), cuda_stream);
     State* d_states;
     MallocOnDeviceStream(d_states, Settings::GetNumGPUThreads(), cuda_stream);
+    joint::Frame* d_frames;
+    MallocOnDeviceStream(d_frames, Settings::GetNumGPUThreads(), cuda_stream);
     uint8_t* d_starting_depths;
     MallocOnDeviceStream(d_starting_depths, Settings::GetNumGPUThreads(), cuda_stream);
     int32_t* d_atomic_offset_idx;
@@ -646,8 +657,8 @@ void DeviceLeafManagerInit (int gpu_idx, SharedSearch& shared_search,
     int32_t* d_pos_queue_idx;
     int32_t pos_queue_num_elements;
     int32_t* d_pos_queue_num_elements;
-    std::vector<std::pair<State, uint8_t>> position_queue(Settings::GetNumGPUThreads());
-    std::pair<State, uint8_t>* d_position_queue;
+    std::vector<SearchNode> position_queue(Settings::GetNumGPUThreads());
+    SearchNode* d_position_queue;
     MallocOnDeviceStream(d_position_queue, Settings::GetNumGPUThreads(), cuda_stream);
     HostRegister(position_queue);
     HostRegister(pos_queue_idx);
@@ -666,7 +677,7 @@ void DeviceLeafManagerInit (int gpu_idx, SharedSearch& shared_search,
     }
 
     DeviceLeafManager(gpu_idx, shared_search, shared_leaf_states, shared_leaf_solution, cuda_stream, grid_dim, d_reg_rotations, d_states,
-            d_starting_depths, d_atomic_offset_idx, d_free_splitmix_idx, d_possible_splitmix_idx, d_atomic_splitmix, d_num_position_threads,
+            d_frames, d_starting_depths, d_atomic_offset_idx, d_free_splitmix_idx, d_possible_splitmix_idx, d_atomic_splitmix, d_num_position_threads,
             device_solution, d_device_solution, num_reg_states, d_num_reg_states, pos_queue_idx, d_pos_queue_idx, pos_queue_num_elements,
             d_pos_queue_num_elements, position_queue, d_position_queue, d_total_num_position_threads, d_temp, num_temp_bytes);
 
@@ -679,6 +690,7 @@ void DeviceLeafManagerInit (int gpu_idx, SharedSearch& shared_search,
     cudaHostUnregister(&pos_queue_num_elements);
     FreeCudaPointerStream(d_reg_rotations, cuda_stream);
     FreeCudaPointerStream(d_states, cuda_stream);
+    FreeCudaPointerStream(d_frames, cuda_stream);
     FreeCudaPointerStream(d_starting_depths, cuda_stream);
     FreeCudaPointerStream(d_atomic_offset_idx, cuda_stream);
     FreeCudaPointerStream(d_free_splitmix_idx, cuda_stream);

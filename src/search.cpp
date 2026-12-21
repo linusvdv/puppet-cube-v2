@@ -10,6 +10,7 @@
 #include "corner.hpp"
 #include "cube.hpp"
 #include "edge.hpp"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "rotation.hpp"
 #include "transposition_table.hpp"
@@ -25,7 +26,7 @@
 #endif  // USE_CUDA
 
 
-using Frontier = std::vector<std::vector<std::vector<std::pair<State, uint8_t>>>>;
+using Frontier = std::vector<std::vector<std::vector<SearchNode>>>;
 constexpr int kNumHeuristicLayers = 60;
 
 // see search.hpp - nullptr unless the web binding installs it
@@ -36,13 +37,13 @@ std::map<State, uint8_t> upload_to_leaf_map;
 
 void SolutionTB(std::vector<Rotations>& tb_rotations, int tb_layer, State state) {
     for (int layer = tb_layer - 1; layer >= 0; layer--) {
-        uint64_t corner_heuristic = corner::GetHeuristic(state.corner_pos, state.corner_orient);
+        uint64_t corner_heuristic = corner::GetHeuristic(state.corner_slot, state.corner_sym);
         for (uint8_t rotation = 0; rotation < kNumRot; rotation++) {
             if (((corner_heuristic >> (8+2*rotation)) & 3) == 3) { // illegal rotation
                 continue;
             }
             State next_state = state;
-            corner::Rotate(next_state.corner_pos, next_state.corner_orient, rotation);
+            corner::Rotate(next_state.corner_slot, next_state.corner_sym, rotation);
             edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rotation);
             if (tablebase::Contains(next_state, layer)) {
                 state = next_state;
@@ -66,13 +67,13 @@ void SolutionSearch(std::vector<Rotations>& search_rotations, int depth, State s
     while (!current_level.empty() && depth != 0) {
         State cur_state = *current_level.begin();
         current_level.erase(current_level.begin());
-        uint64_t corner_heuristic = corner::GetHeuristic(cur_state.corner_pos, cur_state.corner_orient);
+        uint64_t corner_heuristic = corner::GetHeuristic(cur_state.corner_slot, cur_state.corner_sym);
         for (uint8_t rotation = 0; rotation < kNumRot; rotation++) {
             if (((corner_heuristic >> (8+2*rotation)) & 3) == 3) { // illegal rotation
                 continue;
             }
             State next_state = cur_state;
-            corner::Rotate(next_state.corner_pos, next_state.corner_orient, rotation);
+            corner::Rotate(next_state.corner_slot, next_state.corner_sym, rotation);
             edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rotation);
             transposition_table::InTT in_tt = transposition_table::Contains(next_state, 2*(depth-1));
             if (in_tt == transposition_table::InTT::kFalse) {
@@ -83,7 +84,7 @@ void SolutionSearch(std::vector<Rotations>& search_rotations, int depth, State s
                 int temp_depth = depth;
                 while (last_depth > temp_depth) {
                     uint8_t to_rotation = visited[cur_state];
-                    corner::Rotate(cur_state.corner_pos, cur_state.corner_orient, GetRevRotation(to_rotation));
+                    corner::Rotate(cur_state.corner_slot, cur_state.corner_sym, GetRevRotation(to_rotation));
                     edge::Rotate(cur_state.edge_pos, cur_state.edge_sym, cur_state.edge_orient, GetRevRotation(to_rotation));
                     search_rotations[temp_depth] = Rotations(GetRevRotation(to_rotation));
                     temp_depth++;
@@ -125,26 +126,30 @@ int GetTBLayer(const State& state) {
 
 
 
-void DFSNextFrontierSearch (const State& state, Frontier& next_frontier,
+void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
                             SharedLeafSolution& shared_leaf_solution,
                             SharedLeafStates& shared_leaf_states,
                             LocalBuffer& local_buffer,
-                            uint64_t& num_positions_search, uint8_t cur_depth, uint8_t depth, int thread_idx) {
+                            uint64_t& num_positions_search, uint8_t depth, int thread_idx) {
     if (shared_leaf_solution.finished.load(std::memory_order_acquire)) {
         return;
     }
 
+    const uint8_t cur_depth = node.depth;
     bool frontier_insert = false;
-    // rotate to the next position
-    uint64_t corner_heuristic = corner::GetHeuristic(state.corner_pos, state.corner_orient);
-    for (uint8_t rotation = 0; rotation < kNumRot; rotation++) {
-        if (((corner_heuristic >> (8+2*rotation)) & 3) == 3) { // illegal rotation
-            continue;
-        }
+    // iterate the legal rotations through the joint module's row (S' is the
+    // last entry = the terminator); the row provides the corner successor,
+    // the real rotation and (with the frame) the joint heuristic
+    const uint32_t row_base = joint::row_index[node.state.corner_slot];
+    bool more = true;
+    for (uint32_t i = 0; more && i < kNumRot; i++) {
+        const joint::RowEntry entry = joint::RowDecode(row_base, node.state.corner_sym, i);
+        more = entry.conj != kNumRot-1;
 
-        State next_state = state;
-        corner::Rotate(next_state.corner_pos, next_state.corner_orient, rotation);
-        edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rotation);
+        State next_state = node.state;
+        next_state.corner_slot = entry.slot;
+        next_state.corner_sym = entry.sym;
+        edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, entry.std_rot);
         num_positions_search++;
 
         // already visited
@@ -153,8 +158,9 @@ void DFSNextFrontierSearch (const State& state, Frontier& next_frontier,
             continue;
         }
 
-        uint8_t max_heuristic = std::max(edge::GetHeuristic(next_state.edge_pos, next_state.edge_orient),
-                                         uint8_t(uint8_t(corner_heuristic) + ((corner_heuristic >> (8+2*rotation)) & 3) - 1));
+        SearchNode next_node{next_state, {}, uint8_t(cur_depth+1)};
+        joint::FrameUpdate(node.frame, next_node.frame, entry.demo_rot, entry.slot, entry.sym);
+        const uint8_t max_heuristic = joint::MaxHeuristic(next_node.frame);
 
         // in tablebase
         if (max_heuristic <= Settings::GetTBDepth() && tablebase::Contains(next_state)) {
@@ -187,7 +193,7 @@ void DFSNextFrontierSearch (const State& state, Frontier& next_frontier,
                 continue;
             }
 
-            local_buffer->push_back({next_state, cur_depth + 1});
+            local_buffer->push_back(next_node);
 
             // insert local buffer when there is space
             if (local_buffer->size() >= size_t(Settings::GetNumPositionsPerBatch())) {
@@ -196,7 +202,7 @@ void DFSNextFrontierSearch (const State& state, Frontier& next_frontier,
                     return int(shared_leaf_states.shared_ptrs.size()) <= Settings::GetNumParallelBatches() || shared_leaf_solution.finished.load(std::memory_order_acquire);
                 });
                 shared_leaf_states.shared_ptrs.push(std::move(local_buffer));
-                local_buffer = std::make_shared<std::vector<std::pair<State, uint8_t>>>();
+                local_buffer = std::make_shared<std::vector<SearchNode>>();
             }
 
             frontier_insert = true;
@@ -208,12 +214,12 @@ void DFSNextFrontierSearch (const State& state, Frontier& next_frontier,
 
 
         // Do further DFS
-        DFSNextFrontierSearch(next_state, next_frontier, shared_leaf_solution, shared_leaf_states, local_buffer, num_positions_search, cur_depth+1, depth, thread_idx);
+        DFSNextFrontierSearch(next_node, next_frontier, shared_leaf_solution, shared_leaf_states, local_buffer, num_positions_search, depth, thread_idx);
     }
 
     if (frontier_insert) {
-        uint8_t heuristic = uint8_t(corner_heuristic) + edge::GetHeuristic(state.edge_pos, state.edge_orient);
-        next_frontier[heuristic][thread_idx].push_back({state, cur_depth});
+        const uint8_t heuristic = joint::MaxHeuristic(node.frame);
+        next_frontier[heuristic][thread_idx].push_back(node);
     }
 }
 
@@ -222,7 +228,7 @@ void FrontierSearch (uint64_t& num_positions_search, SharedLeafSolution& shared_
                      SharedLeafStates& shared_leaf_states, uint8_t depth,
                      Frontier& cur_frontier, Frontier& next_frontier, std::atomic<long long>& frontier_idx, int thread_idx) {
     // local buffer for leaf search
-    LocalBuffer local_buffer = std::make_shared<std::vector<std::pair<State, uint8_t>>>();
+    LocalBuffer local_buffer = std::make_shared<std::vector<SearchNode>>();
 
     long long accumulator = 0;
     int heuristic_layer = 0;
@@ -248,7 +254,7 @@ void FrontierSearch (uint64_t& num_positions_search, SharedLeafSolution& shared_
             break;
         }
 
-        DFSNextFrontierSearch(cur_frontier[heuristic_layer][thread_layer][cur_idx-accumulator].first, next_frontier, shared_leaf_solution, shared_leaf_states, local_buffer, num_positions_search, cur_frontier[heuristic_layer][thread_layer][cur_idx-accumulator].second, depth, thread_idx);
+        DFSNextFrontierSearch(cur_frontier[heuristic_layer][thread_layer][cur_idx-accumulator], next_frontier, shared_leaf_solution, shared_leaf_states, local_buffer, num_positions_search, depth, thread_idx);
     }
 
     // insert element if the search is not finished with the current level
@@ -258,7 +264,7 @@ void FrontierSearch (uint64_t& num_positions_search, SharedLeafSolution& shared_
             return int(shared_leaf_states.shared_ptrs.size()) <= Settings::GetNumParallelBatches() || shared_leaf_solution.finished.load(std::memory_order_acquire);
         });
         shared_leaf_states.shared_ptrs.push(std::move(local_buffer));
-        local_buffer = std::make_shared<std::vector<std::pair<State, uint8_t>>>();
+        local_buffer = std::make_shared<std::vector<SearchNode>>();
     }
 }
 
@@ -268,18 +274,17 @@ void BaseSearchManager (
     SharedLeafSolution& shared_leaf_solution,
     SharedLeafStates& shared_leaf_states,
     ThreadPool& search_thread_pool,
-    State state, int scramble_idx,
+    State state, const joint::Frame& start_frame, int scramble_idx,
     uint8_t& solution_depth,
     uint64_t& total_num_positions
 ) {
-    solution_depth = std::max({uint8_t(corner::GetHeuristic(state.corner_pos, state.corner_orient)),
-                                  edge::GetHeuristic(state.edge_pos, state.edge_orient),
+    solution_depth = std::max({joint::MaxHeuristic(start_frame),
                                   uint8_t(Settings::GetTBDepth()+1)}) + 1;
 
     uint64_t num_positions_search = 0;
 
-    Frontier cur_frontier(kNumHeuristicLayers, std::vector<std::vector<std::pair<State, uint8_t>>>(Settings::GetNumThreads()));
-    cur_frontier[0][0].push_back({state, 0});
+    Frontier cur_frontier(kNumHeuristicLayers, std::vector<std::vector<SearchNode>>(Settings::GetNumThreads()));
+    cur_frontier[0][0].push_back({state, start_frame, 0});
 
     shared_leaf_states.scramble_idx = scramble_idx;
     for (; solution_depth < 254; solution_depth++) {
@@ -288,7 +293,7 @@ void BaseSearchManager (
         LOG_EXTRA("Start with depth", solution_depth);
 
         // Search
-        Frontier next_frontier(kNumHeuristicLayers, std::vector<std::vector<std::pair<State, uint8_t>>>(Settings::GetNumThreads()));
+        Frontier next_frontier(kNumHeuristicLayers, std::vector<std::vector<SearchNode>>(Settings::GetNumThreads()));
         std::vector<uint64_t> num_positions_search_threads(Settings::GetNumThreads(), 0);
         std::atomic<long long> frontier_idx = 0;
         search_thread_pool.Run([&](size_t thread_id){FrontierSearch(num_positions_search_threads[thread_id], shared_leaf_solution, shared_leaf_states, solution_depth, cur_frontier, next_frontier, frontier_idx, thread_id);});
@@ -330,7 +335,7 @@ void BaseSearchManager (
     // delete all remaining elements of the queue
     {
         std::lock_guard<std::mutex> lock(shared_leaf_states.mtx);
-        std::queue<std::shared_ptr<std::vector<std::pair<State, uint8_t>>>>().swap(shared_leaf_states.shared_ptrs);
+        std::queue<std::shared_ptr<std::vector<SearchNode>>>().swap(shared_leaf_states.shared_ptrs);
     }
 
     total_num_positions = num_positions_leaf + num_positions_search;
@@ -341,7 +346,8 @@ void BaseSearchManager (
 // takes the tablebase short circuit), notifies the gui about the solution
 // and verifies the solution by replaying it
 void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solution, SharedLeafStates& shared_leaf_states,
-              ThreadPool& search_thread_pool, const State& start_state, size_t idx, size_t num_runs,
+              ThreadPool& search_thread_pool, const State& start_state, const joint::Frame& start_frame,
+              size_t idx, size_t num_runs,
               const std::vector<uint8_t>& scramble, double& acc_depth, uint64_t& acc_total_num_positions,
               const SearchEventCallback& event_callback) {
     // notify the gui about the scramble of this run
@@ -375,7 +381,7 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
     uint8_t solution_depth = 0;
     uint64_t total_num_positions = 0;
     BaseSearchManager(shared_search, shared_leaf_solution, shared_leaf_states, search_thread_pool,
-                      start_state, idx, solution_depth, total_num_positions);
+                      start_state, start_frame, idx, solution_depth, total_num_positions);
 
     acc_depth += solution_depth;
     acc_total_num_positions += total_num_positions;
@@ -403,7 +409,7 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
     if (Logger::GetLoggerLevel() >= LoggerLevel::kExtra) { // test if the solution works
         State test_state = start_state;
         for (Rotations rotation : solution_rotations) {
-            corner::Rotate(test_state.corner_pos, test_state.corner_orient, uint8_t(rotation));
+            corner::Rotate(test_state.corner_slot, test_state.corner_sym, uint8_t(rotation));
             edge::Rotate(test_state.edge_pos, test_state.edge_sym, test_state.edge_orient, uint8_t(rotation));
         }
         if (test_state != kSolvedState) {
@@ -415,6 +421,7 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
 
 // search loop shared by the scramble search and the user input position search
 void SearchManagerRuns(const std::vector<State>& start_states, const std::vector<std::vector<uint8_t>>& scrambles,
+                       const std::vector<joint::Frame>& start_frames,
                        const SearchEventCallback& event_callback, size_t run_offset) {
     // start timing
     std::chrono::time_point start_time = std::chrono::high_resolution_clock::now();
@@ -454,7 +461,7 @@ void SearchManagerRuns(const std::vector<State>& start_states, const std::vector
         // the event run index and the log numbering are global (offset by
         // the runs of previously started searches)
         SolveRun(shared_search, shared_leaf_solution, shared_leaf_states, search_thread_pool,
-                 start_states[idx], idx + run_offset, start_states.size() + run_offset, scrambles[idx],
+                 start_states[idx], start_frames[idx], idx + run_offset, start_states.size() + run_offset, scrambles[idx],
                  acc_depth, acc_total_num_positions, event_callback);
     }
     shared_search.finished.store(true);
@@ -483,11 +490,18 @@ void SearchManager (const SearchEventCallback& event_callback, size_t run_offset
     std::vector<State> random_positions = RandomPositions(Settings::GetNumRuns(), int(Settings::GetRunOffset() + run_offset), scrambles);
     LOG_ALL("Calculated random positions");
 
-    SearchManagerRuns(random_positions, scrambles, event_callback, run_offset);
+    // the joint heuristic frames of the scrambles (chained from solved)
+    std::vector<joint::Frame> start_frames;
+    start_frames.reserve(scrambles.size());
+    for (const std::vector<uint8_t>& scramble : scrambles) {
+        start_frames.push_back(joint::FrameAfterMoves(scramble));
+    }
+
+    SearchManagerRuns(random_positions, scrambles, start_frames, event_callback, run_offset);
 }
 
 
 // solves a single user input position (no scramble, run index 0)
-void SearchManagerCustom(const State& state, const SearchEventCallback& event_callback) {
-    SearchManagerRuns({state}, {std::vector<uint8_t>()}, event_callback, 0);
+void SearchManagerCustom(const State& state, const joint::Frame& start_frame, const SearchEventCallback& event_callback) {
+    SearchManagerRuns({state}, {std::vector<uint8_t>()}, {start_frame}, event_callback, 0);
 }

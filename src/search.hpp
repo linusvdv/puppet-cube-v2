@@ -14,10 +14,23 @@ using SearchBarrier = std::barrier<>;
 #include <cstdint>
 
 #include "cube.hpp"
+#include "joint.hpp"
+
+
+// one node flowing through the search: the compact state, the joint
+// heuristic frame and the depth. The frame is a pure function of the state
+// (carried because the mod 3 storage can only recover exact values from the
+// parent's) - which is also why it never enters the transposition table:
+// two paths reaching the same state have the same frame.
+struct SearchNode {
+    State state;
+    joint::Frame frame;
+    uint8_t depth;
+};
 
 
 struct SharedLeafStates {
-    std::queue<std::shared_ptr<std::vector<std::pair<State, uint8_t>>>> shared_ptrs;
+    std::queue<std::shared_ptr<std::vector<SearchNode>>> shared_ptrs;
     std::atomic<bool> finished_depth = false;
     std::mutex mtx;
     std::condition_variable cv;
@@ -42,7 +55,7 @@ struct SharedSearch {
 };
 
 
-using LocalBuffer = std::shared_ptr<std::vector<std::pair<State, uint8_t>>>;
+using LocalBuffer = std::shared_ptr<std::vector<SearchNode>>;
 
 
 void CpuLeafManager (SharedSearch& shared_search, SharedLeafStates& shared_leaf_states, SharedLeafSolution& shared_leaf_solution);
@@ -71,4 +84,5 @@ extern SearchIterationHook search_iteration_hook;
 
 void SearchManager(const SearchEventCallback& event_callback = nullptr,
                    size_t run_offset = 0);
-void SearchManagerCustom(const State& state, const SearchEventCallback& event_callback = nullptr);
+void SearchManagerCustom(const State& state, const joint::Frame& start_frame,
+                         const SearchEventCallback& event_callback = nullptr);

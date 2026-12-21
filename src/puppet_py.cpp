@@ -11,6 +11,7 @@
 #include "corner.hpp"
 #include "duplicate_rotations.hpp"
 #include "edge.hpp"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "position_input.hpp"
 #include "rotation.hpp"
@@ -23,6 +24,7 @@
 #ifdef USE_CUDA
 #include "corner_bridge.hpp"
 #include "edge_bridge.hpp"
+#include "joint_bridge.hpp"
 #include "info_bridge.hpp"
 #include "leaf_search_bridge.hpp"
 #include "tablebase_bridge.hpp"
@@ -93,6 +95,7 @@ void Initialize (const std::vector<std::string>& arguments) {
     RotationInit();
     edge::Init();
     corner::Init();
+    joint::Init();
     tablebase::Init();
     DuplicateRotations::Initialize();
     LOG_INFO("Loaded Precomputation");
@@ -103,6 +106,8 @@ void Initialize (const std::vector<std::string>& arguments) {
         edge::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Corner Precomputation Uploading to Device");
         corner::UploadPrecomputationToDevice();
+        LOG_EXTRA("Start Joint Heuristic Uploading to Device");
+        joint::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Tablebase Precomputation Uploading to Device");
         tablebase::UploadPrecomputationToDevice();
         LOG_INFO("Precomputation Uploaded to Device");
@@ -180,7 +185,7 @@ py::object ConvertPositionBinding (const std::vector<PlacementTuple>& corners, c
         return py::make_tuple(false, py::none(), result.error, result.message);
     }
     const State& state = result.state;
-    return py::make_tuple(true, py::make_tuple(state.edge_pos, state.corner_pos, state.corner_orient,
+    return py::make_tuple(true, py::make_tuple(state.edge_pos, state.corner_slot, state.corner_sym,
                                                state.edge_orient, state.edge_sym),
                           result.error, result.message);
 }
@@ -202,7 +207,7 @@ void SolvePosition (const std::vector<PlacementTuple>& corners, const std::vecto
 
     {
         py::gil_scoped_release release;
-        SearchManagerCustom(result.state, MakeTrampoline(event_callback));
+        SearchManagerCustom(result.state, result.frame, MakeTrampoline(event_callback));
     }
 }
 
@@ -217,13 +222,13 @@ std::array<uint32_t, 5> StateAfterMoves (const std::vector<uint8_t>& moves, cons
     State state = kSolvedState;
     if (!start_state.is_none()) {
         std::array<uint32_t, 5> fields = start_state.cast<std::array<uint32_t, 5>>();
-        state = State{fields[0], uint16_t(fields[1]), uint16_t(fields[2]), uint16_t(fields[3]), uint8_t(fields[4])};
+        state = State{fields[0], fields[1], uint8_t(fields[2]), uint16_t(fields[3]), uint8_t(fields[4])};
     }
     for (uint8_t rot : moves) {
-        corner::Rotate(state.corner_pos, state.corner_orient, rot);
+        corner::Rotate(state.corner_slot, state.corner_sym, rot);
         edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rot);
     }
-    return {state.edge_pos, state.corner_pos, state.corner_orient, state.edge_orient, state.edge_sym};
+    return {state.edge_pos, state.corner_slot, state.corner_sym, state.edge_orient, state.edge_sym};
 }
 
 

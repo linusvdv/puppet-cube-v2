@@ -60,9 +60,9 @@ inline void InverseStateHash1(const uint64_t tb_size, uint64_t idx, uint64_t val
 
     packed_state ^= uint64_t(out_state.edge_sym) << 58; // NOLINT
     out_state.edge_pos      = uint32_t(packed_state & 0xFFFFFFULL);         // 24 bits NOLINT
-    out_state.corner_pos    = uint16_t((packed_state >> 24) & 0xFFFFULL);   // 16 bits NOLINT
-    out_state.corner_orient = uint16_t((packed_state >> 40) & 0xFFFULL);    // 12 bits NOLINT
-    out_state.edge_orient   = uint16_t((packed_state >> 52) & 0x7FFULL);    // 11 bits NOLINT
+    out_state.corner_slot   = uint32_t((packed_state >> 24) & 0x1FFFFFULL); // 21 bits NOLINT
+    out_state.corner_sym    = uint8_t((packed_state >> 45) & 0x7ULL);       // 3 bits NOLINT
+    out_state.edge_orient   = uint16_t((packed_state >> 48) & 0x7FFULL);    // 11 bits NOLINT
 }
 
 
@@ -79,9 +79,9 @@ inline void InverseStateHash2(const uint64_t tb_size, uint64_t idx, uint64_t val
 
     packed_state ^= uint64_t(out_state.edge_sym) << 58; // NOLINT
     out_state.edge_pos      = uint32_t(packed_state & 0xFFFFFFULL);         // 24 bits NOLINT
-    out_state.corner_pos    = uint16_t((packed_state >> 24) & 0xFFFFULL);   // 16 bits NOLINT
-    out_state.corner_orient = uint16_t((packed_state >> 40) & 0xFFFULL);    // 12 bits NOLINT
-    out_state.edge_orient   = uint16_t((packed_state >> 52) & 0x7FFULL);    // 11 bits NOLINT
+    out_state.corner_slot   = uint32_t((packed_state >> 24) & 0x1FFFFFULL); // 21 bits NOLINT
+    out_state.corner_sym    = uint8_t((packed_state >> 45) & 0x7ULL);       // 3 bits NOLINT
+    out_state.edge_orient   = uint16_t((packed_state >> 48) & 0x7FFULL);    // 11 bits NOLINT
 }
 
 
@@ -224,13 +224,13 @@ void GenerateDepth(const Tablebase& tb_prev_depth, const Tablebase& tb_cur_depth
                             }
                             InverseStateHash2(cur_size, idx-cur_size, tb_cur_depth[idx][bucket], state);
                         }
-                        uint64_t corner_heuristic = corner::GetHeuristic(state.corner_pos, state.corner_orient);
+                        uint64_t corner_heuristic = corner::GetHeuristic(state.corner_slot, state.corner_sym);
                         for (uint8_t rot = 0; rot < kNumRot; rot++) {
                             if (((corner_heuristic >> (8+2*rot)) & 3) == 3) { // illegal rotation
                                 continue;
                             }
                             State next_state = state;
-                            corner::Rotate(next_state.corner_pos, next_state.corner_orient, rot);
+                            corner::Rotate(next_state.corner_slot, next_state.corner_sym, rot);
                             edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rot);
                             if (TablebaseContains(tb_prev_depth, next_state) || TablebaseContains(tb_cur_depth, next_state)) {
                                 continue;

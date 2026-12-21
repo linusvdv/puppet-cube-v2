@@ -17,9 +17,9 @@ __device__ inline void DSplitMix64(uint64_t& num) {
 // hashing State such that it is reconstructable
 __device__ inline void DGetStateHash1(const uint64_t tb_size, uint64_t& idx, uint64_t& value, const State& state) {
     value = state.edge_pos;
-    value |= uint64_t(state.corner_pos) << 24;      // NOLINT
-    value |= uint64_t(state.corner_orient) << 40;   // NOLINT
-    value |= uint64_t(state.edge_orient) << 52;     // NOLINT
+    value |= uint64_t(state.corner_slot) << 24;      // NOLINT
+    value |= uint64_t(state.corner_sym) << 45;       // NOLINT
+    value |= uint64_t(state.edge_orient) << 48;      // NOLINT
     value ^= uint64_t(state.edge_sym) << (58); // NOLINT this overlaps with the previous value so edge_sym has to be able to be retrieved later
 
     DSplitMix64(value);
@@ -34,9 +34,9 @@ __device__ inline void DGetStateHash1(const uint64_t tb_size, uint64_t& idx, uin
 // hashing State such that it is reconstructable
 __device__ inline void DGetStateHash2(const uint64_t tb_size, uint64_t& idx, uint64_t& value, const State& state) {
     value = state.edge_pos;
-    value |= uint64_t(state.corner_pos) << 24;      // NOLINT
-    value |= uint64_t(state.corner_orient) << 40;   // NOLINT
-    value |= uint64_t(state.edge_orient) << 52;     // NOLINT
+    value |= uint64_t(state.corner_slot) << 24;      // NOLINT
+    value |= uint64_t(state.corner_sym) << 45;       // NOLINT
+    value |= uint64_t(state.edge_orient) << 48;      // NOLINT
     value ^= uint64_t(state.edge_sym) << (58); // NOLINT this overlaps with the previous value so edge_sym has to be able to be retrieved later
 
     value ^= 0x5555555555555555ULL; // NOLINT

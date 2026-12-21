@@ -1,16 +1,36 @@
 #pragma once
+#include <array>
 #include <cstdint>
+#include <vector>
 
+#include "rotation.hpp"
 #include "utils.hpp"
 
 
 namespace corner {
 constexpr int kNumCorners = 8;
-constexpr uint16_t kNumPos = Factorial(kNumCorners);
-constexpr uint16_t kNumOrient = Power(3, 7);
+constexpr uint16_t kNumPos = Factorial(kNumCorners); // 40320 (raw lehmer position space)
+constexpr uint16_t kNumOrient = Power(3, 7);         // 2187 (raw orientation space)
+constexpr int kNumSym = 6;                           // the corner symmetry group
+constexpr uint32_t kNumSlots = 1922856;              // reachable (class, frame) pairs
+constexpr uint8_t kMaxSymChanges = 32;               // 5 bits in slot_move
+constexpr uint32_t kIllegalMove = 0xFFFFFFFFu;
+constexpr uint32_t kSlotIdMask = (1u << 22) - 1;     // next slot id, low 22 bits
+
+
+// the module tables (the joint module and the device upload read them)
+extern std::vector<std::array<uint32_t, kNumRot>> slot_move;  // [slot][std rot]
+extern std::vector<std::array<uint32_t, kNumSym>> slot_image; // [slot][h]
+extern std::vector<uint64_t> word;                            // [slot*kNumSym + sym]
+extern std::vector<uint8_t> conj_rot;     // [sym*kNumRot + std rot]
+extern std::vector<uint8_t> sym_change;   // [change*kNumSym + sym] = new sym | h << 3
+extern uint8_t sym_change_cnt;
 
 
 void Init();
-uint64_t GetHeuristic(uint16_t pos, uint16_t orient);
-void Rotate(uint16_t& pos, uint16_t& orient, uint8_t rot);
+uint64_t GetHeuristic(uint32_t slot, uint8_t sym);
+bool Rotate(uint32_t& slot, uint8_t& sym, uint8_t rot);
+// raw (pos, orient) -> (slot << 3) | sym for the user input conversion;
+// kIllegalMove if the raw corner state is not reachable (bandaged)
+uint32_t RawToState(uint16_t pos, uint16_t orient);
 }

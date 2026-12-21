@@ -4,10 +4,10 @@
 
 struct State {
     uint32_t edge_pos;      // 9985968 -> 24 bits
-    uint16_t corner_pos;    //   40320 -> 16 bits
-    uint16_t corner_orient; //    2187 -> 12 bits
-    uint16_t edge_orient;   //    2048 -> 11 bits
-    uint8_t edge_sym;       //      48 ->  6 bits
+    uint32_t corner_slot;   // 1922856 -> 21 bits (6-fold symmetry reduced corner state)
+    uint8_t corner_sym;     //      6 ->  3 bits (the witness symmetry of the slot)
+    uint16_t edge_orient;   //   2048 -> 11 bits
+    uint8_t edge_sym;       //     48 ->  6 bits
     std::strong_ordering operator<=>(const State&) const = default;
 };
 
@@ -31,9 +31,9 @@ constexpr uint64_t kNeutralElementXOR = 63;
 // hashing State such that it is reconstructable
 inline void GetStateHash1(const uint64_t tb_size, uint64_t& idx, uint64_t& value, const State& state) {
     value = state.edge_pos;
-    value |= uint64_t(state.corner_pos) << 24;      // NOLINT
-    value |= uint64_t(state.corner_orient) << 40;   // NOLINT
-    value |= uint64_t(state.edge_orient) << 52;     // NOLINT
+    value |= uint64_t(state.corner_slot) << 24;      // NOLINT
+    value |= uint64_t(state.corner_sym) << 45;       // NOLINT
+    value |= uint64_t(state.edge_orient) << 48;      // NOLINT
     value ^= uint64_t(state.edge_sym) << (58); // NOLINT this overlaps with the previous value so edge_sym has to be able to be retrieved later
 
     SplitMix64(value);
@@ -48,9 +48,9 @@ inline void GetStateHash1(const uint64_t tb_size, uint64_t& idx, uint64_t& value
 // hashing State such that it is reconstructable
 inline void GetStateHash2(const uint64_t tb_size, uint64_t& idx, uint64_t& value, const State& state) {
     value = state.edge_pos;
-    value |= uint64_t(state.corner_pos) << 24;      // NOLINT
-    value |= uint64_t(state.corner_orient) << 40;   // NOLINT
-    value |= uint64_t(state.edge_orient) << 52;     // NOLINT
+    value |= uint64_t(state.corner_slot) << 24;      // NOLINT
+    value |= uint64_t(state.corner_sym) << 45;       // NOLINT
+    value |= uint64_t(state.edge_orient) << 48;      // NOLINT
     value ^= uint64_t(state.edge_sym) << (58); // NOLINT this overlaps with the previous value so edge_sym has to be able to be retrieved later
 
     value ^= 0x5555555555555555ULL; // NOLINT
@@ -64,5 +64,5 @@ inline void GetStateHash2(const uint64_t tb_size, uint64_t& idx, uint64_t& value
     value ^= state.edge_sym;
 }
 
-constexpr State kSolvedState{uint32_t(0), uint16_t(0), uint16_t(0), uint16_t(0), uint8_t(0)};
-constexpr State kNonLegalState{uint32_t(~0U), uint16_t(~0U), uint16_t(~0U), uint16_t(~0U), uint8_t(~0U)};
+constexpr State kSolvedState{uint32_t(0), uint32_t(0), uint8_t(0), uint16_t(0), uint8_t(0)};
+constexpr State kNonLegalState{uint32_t(~0U), uint32_t(~0U), uint8_t(~0U), uint16_t(~0U), uint8_t(~0U)};

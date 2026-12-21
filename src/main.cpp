@@ -4,6 +4,7 @@
 #include "duplicate_rotations.hpp"
 #include "edge.hpp"
 #include "info.hpp"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "rotation.hpp"
 #include "search.hpp"
@@ -15,6 +16,7 @@
 #ifdef USE_CUDA
 #include "corner_bridge.hpp"
 #include "edge_bridge.hpp"
+#include "joint_bridge.hpp"
 #include "info_bridge.hpp"
 #include "leaf_search_bridge.hpp"
 #include "tablebase_bridge.hpp"
@@ -50,6 +52,7 @@ int main(int argc, char *argv[]) {
     RotationInit();
     edge::Init();
     corner::Init();
+    joint::Init();
     tablebase::Init();
     DuplicateRotations::Initialize();
     LOG_INFO("Loaded Precomputation");
@@ -60,6 +63,8 @@ int main(int argc, char *argv[]) {
         edge::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Corner Precomputation Uploading to Device");
         corner::UploadPrecomputationToDevice();
+        LOG_EXTRA("Start Joint Heuristic Uploading to Device");
+        joint::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Tablebase Precomputation Uploading to Device");
         tablebase::UploadPrecomputationToDevice();
         LOG_INFO("Precomputation Uploaded to Device");

@@ -253,6 +253,9 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
         result.message = "corner orientation parity is wrong (the last corner is twisted)";
         return result;
     }
+    // the reduced corner state (slot, sym); raw corner states that are not
+    // reachable (bandaged) have no slot at all
+    uint32_t corner_raw = corner::RawToState(corner_pos, corner_orient);
 
     // ---------------- edges ----------------
     std::array<uint8_t, kNumEdges> edge_perm{};
@@ -371,8 +374,9 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
 
     // ---------------- solvability ----------------
     // the corner sub state has to be reachable from the solved state
-    // (unvisited and illegal states keep the zero word in the heuristic)
-    if (corner::GetHeuristic(corner_pos, corner_orient) == 0) {
+    // (raw states without a slot are not reachable - the solved state
+    // itself has slot 0 and passes)
+    if (corner_raw == corner::kIllegalMove) {
         result.error = PositionError::kCornerUnsolvable;
         result.message = "the corner position is not solvable (bandaged)";
         return result;
@@ -386,9 +390,32 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
     }
 
     result.ok = true;
-    result.state = State{edge_pos, corner_pos, corner_orient, edge_orient, edge_sym};
-    LOG_EXTRA("converted input position: edge_pos", edge_pos, "corner_pos", corner_pos,
-              "corner_orient", corner_orient, "edge_orient", edge_orient, "edge_sym", edge_sym);
+    result.state = State{edge_pos, corner_raw >> 3, uint8_t(corner_raw & 7), edge_orient, edge_sym};
+
+    // the joint heuristic frame of the position: the pair cfgs come from the
+    // piece level placements (the raw marker directions), the exact values
+    // from the residue descent
+    uint16_t pairs[joint::kNumProbes];
+    for (int j = 0; j < joint::kNumProbes; j++) {
+        const auto [a, b] = joint::kProbes[j];
+        const uint8_t slot_a = edge_perm[a];
+        const uint8_t slot_b = edge_perm[b];
+        const uint8_t marker_a = data.edge_data.xyz_to_idx_orient[slot_a].at(primary_dirs[slot_a]);
+        const uint8_t marker_b = data.edge_data.xyz_to_idx_orient[slot_b].at(primary_dirs[slot_b]);
+        pairs[j] = joint::PackPair(slot_a, marker_a, slot_b, marker_b);
+    }
+    result.frame = joint::RootFrame(result.state.corner_slot, result.state.corner_sym, pairs);
+    for (int j = 0; j < joint::kNumProbes; j++) {
+        if (result.frame.value[j] == 255) {
+            result.ok = false;
+            result.error = PositionError::kInternal;
+            result.message = "joint heuristic descent failed for the position";
+            return result;
+        }
+    }
+
+    LOG_EXTRA("converted input position: edge_pos", edge_pos, "corner_slot", corner_raw >> 3,
+              "corner_sym", corner_raw & 7, "edge_orient", edge_orient, "edge_sym", edge_sym);
     return result;
 }
 
