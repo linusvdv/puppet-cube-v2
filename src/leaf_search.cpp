@@ -93,9 +93,16 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
 
         // the child node (a local - a pruned child is simply discarded)
         joint::StateUpdate(states[idx], entry, states[idx+1]);
-        joint::FrameUpdate(states[idx+1], frames[idx], entry, frames[idx+1]);
-        uint8_t max_heuristic = joint::MaxHeuristic(frames[idx+1]);
         num_positions++;
+        // the frame update aborts as soon as a value reaches the prune
+        // bound (the child cannot survive it) - the max over the surviving
+        // values is then below the bound by construction
+        const int remaining = int(cur_depth) - int(idx) - 1 - int(starting_depth);
+        if (!joint::FrameUpdate(states[idx+1], frames[idx], entry, frames[idx+1],
+                                uint8_t(remaining > 0 ? remaining : 0))) {
+            continue;
+        }
+        uint8_t max_heuristic = joint::MaxHeuristic(frames[idx+1]);
 
         if (max_heuristic + idx + 1 + starting_depth >= cur_depth) {
             // not possible to solve the next state with the current depth

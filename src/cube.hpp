@@ -4,6 +4,15 @@
 #include <utility>
 
 
+// the free functions in this header are pure arithmetic and shared
+// verbatim with the device code (no duplicated D-variants to keep in sync)
+#ifdef __CUDACC__
+#define CUBE_HOST_DEVICE __host__ __device__
+#else
+#define CUBE_HOST_DEVICE
+#endif
+
+
 // the tracked edge pairs are part of the state definition, so their model
 // constants live here: the 6 probes form a fixed perfect matching over the
 // 12 edges and together determine the full edge permutation + orientation
@@ -20,7 +29,7 @@ constexpr std::pair<uint8_t, uint8_t> kProbes[kNumProbes] = {
 // packs a pair cfg from (slot, marker index) of both tracked edges - the
 // piece level model (s2 != s1; the second slot is indexed over the 11
 // remaining slots, the marker over the slot's 2 orientation vectors)
-constexpr uint16_t PackPair(int s1, int o1, int s2, int o2) {
+CUBE_HOST_DEVICE constexpr uint16_t PackPair(int s1, int o1, int s2, int o2) {
     return uint16_t((((s1 * 2 + o1) * 11 + (s2 - int(s2 > s1))) * 2 + o2));
 }
 
@@ -59,13 +68,23 @@ constexpr State kNonLegalState = [] {
 }();
 
 
-// the free functions below are pure arithmetic and shared verbatim with the
-// device code (no duplicated D-variants to keep in sync)
-#ifdef __CUDACC__
-#define CUBE_HOST_DEVICE __host__ __device__
-#else
-#define CUBE_HOST_DEVICE
-#endif
+// the CUBE_HOST_DEVICE macro at the top of this header marks the free
+// arithmetic functions below as shared host/device code
+
+
+// unpacks a pair cfg back into (slot, marker index) of both tracked edges
+// (the inverse of PackPair) - used to assemble cross pair cfgs from the
+// tracked matching cfgs
+CUBE_HOST_DEVICE inline void UnpackPair(uint16_t cfg, int& s1, int& o1,
+                                        int& s2, int& o2) {
+    const int v = int(cfg) >> 1;  // (s1*2+o1)*11 + (s2 - (s2 > s1))
+    const int a = v / 11;         // s1*2 + o1
+    const int b = v - a * 11;     // s2 - (s2 > s1)
+    s1 = a >> 1;
+    o1 = a & 1;
+    s2 = b + int(b >= s1);
+    o2 = int(cfg) & 1;
+}
 
 
 // ==================== the packed state ====================

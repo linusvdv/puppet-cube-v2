@@ -363,7 +363,7 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
     // the joint heuristic frame values of the position: a per-probe residue
     // descent to the solved joint state
     result.frame = joint::RootFrame(result.state);
-    for (int j = 0; j < kNumProbes; j++) {
+    for (int j = 0; j < joint::kNumHeurProbes; j++) {
         if (result.frame.value[j] == 255) {
             result.ok = false;
             result.error = PositionError::kInternal;

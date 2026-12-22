@@ -11,7 +11,7 @@ extern std::vector<uint32_t> row_index;
 extern std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
 extern std::vector<std::array<uint32_t, kRowWords>> heuristic;
 extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;
-extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_rel;
+extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumHeurProbes>> edge_rel;
 extern std::vector<std::array<uint8_t, 32>> sym_change;
 extern std::vector<std::array<uint8_t, 18>> rot_change;
 
@@ -23,15 +23,6 @@ __constant__ uint16_t* d_edge_change = nullptr;
 __constant__ uint16_t* d_edge_rel = nullptr;
 __constant__ uint8_t* d_sym_change = nullptr;
 __constant__ uint8_t* d_rot_change = nullptr;
-
-// the demo rotation order tables for runtime indexing on the device (same
-// values as the constexpr C arrays in joint.hpp)
-__constant__ uint8_t kDRotNewToStd[18] = {
-    0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 13, 14, 15, 16, 17,
-};
-__constant__ uint8_t kDRotStdToNew[18] = {
-    0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 13, 14, 15, 16, 17,
-};
 
 
 void UploadPrecomputationToDevice() {

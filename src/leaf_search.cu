@@ -147,14 +147,21 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
         // committed node survives the kernel launch)
         State child_state;
         joint::DStateUpdate(state, entry, child_state);
+        num_position_thread++;
+        // the frame update aborts as soon as a value reaches the prune
+        // bound (the child cannot survive it)
+        const int remaining =
+            int(cur_depth) - int(reg_rotations.idx) - 1 - int(starting_depth);
         joint::Frame child_frame;
-        joint::DFrameUpdate(child_state, frame, entry, child_frame);
+        if (!joint::DFrameUpdate(child_state, frame, entry, child_frame,
+                                 uint8_t(remaining > 0 ? remaining : 0))) {
+            continue;
+        }
         uint8_t max_heuristic = 0;
         #pragma unroll
-        for (int j = 0; j < kNumProbes; j++) {
+        for (int j = 0; j < joint::kNumHeurProbes; j++) {
             max_heuristic = max(max_heuristic, child_frame.value[j]);
         }
-        num_position_thread++;
 
         if (max_heuristic + reg_rotations.idx + 1 + starting_depth >= cur_depth) {
             // not possible to solve the next state with the current depth

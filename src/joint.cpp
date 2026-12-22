@@ -31,13 +31,26 @@ std::vector<uint32_t> row_index;
 std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
 std::vector<std::array<uint32_t, kRowWords>> heuristic;
 std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;  // [demo rot][probe]
-std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_rel;     // [sym][probe]
+std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumHeurProbes>> edge_rel;  // [sym][probe]
 std::vector<std::array<uint8_t, 32>> sym_change;          // [sym][change]
 std::vector<std::array<uint8_t, 18>> rot_change;          // [sym][conj demo rot]
-std::array<uint16_t, kNumProbes> probe_home{};
+std::array<uint16_t, kNumHeurProbes> probe_home{};
 
 
 namespace {
+
+// pins RotNewStdMap to the historical lookup-table values
+constexpr bool RotNewStdMapCheck() {
+    constexpr uint8_t ref[18] = {0, 2, 1, 3, 4, 6, 5, 7, 8,
+                                 10, 9, 11, 12, 13, 14, 15, 16, 17};
+    for (int r = 0; r < 18; r++) {
+        if (RotNewStdMap(uint8_t(r)) != ref[r]) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(RotNewStdMapCheck(), "RotNewStdMap must reproduce the table");
 
 constexpr int kNumEdges = 12;
 constexpr uint64_t kExpectedJoint = uint64_t(11382336) * kPairCfg;
@@ -47,6 +60,51 @@ constexpr std::array<std::pair<uint8_t, uint8_t>, kNumSlices> kFacePairs{{
     {0, 3}, {0, 8}, {1, 2}, {1, 9}, {4, 5}, {4, 6},
     {2, 10}, {3, 11}, {5, 7}, {6, 7}, {8, 11}, {9, 10},
 }};
+
+
+// pins GetCrossProbe to the matching + face-pair structure: every half of
+// the state's matching cfgs is used exactly once, the two halves of a
+// cross probe belong to different matching probes, the claimed edges sit
+// at the claimed halves and every cross pair is a face pair
+constexpr bool CrossProbesCheck() {
+    bool used[kNumProbes * 2] = {};
+    for (int t = 0; t < kNumCrossProbes; t++) {
+        const CrossProbe cp = GetCrossProbe(t);
+        if ((cp.half_a >> 1) == (cp.half_b >> 1)) {
+            return false;  // both halves from the same matching probe
+        }
+        if (used[cp.half_a] || used[cp.half_b]) {
+            return false;  // a half is used twice
+        }
+        used[cp.half_a] = used[cp.half_b] = true;
+        const int ea = (cp.half_a & 1) ? kProbes[cp.half_a >> 1].second
+                                       : kProbes[cp.half_a >> 1].first;
+        const int eb = (cp.half_b & 1) ? kProbes[cp.half_b >> 1].second
+                                       : kProbes[cp.half_b >> 1].first;
+        if (ea != int(cp.edge_a) || eb != int(cp.edge_b)) {
+            return false;
+        }
+        const int lo = int(std::min(cp.edge_a, cp.edge_b));
+        const int hi = int(std::max(cp.edge_a, cp.edge_b));
+        bool is_face = false;
+        for (const auto& [a, b] : kFacePairs) {
+            if (int(a) == lo && int(b) == hi) {
+                is_face = true;
+                break;
+            }
+        }
+        if (!is_face) {
+            return false;
+        }
+    }
+    for (bool u : used) {
+        if (!u) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(CrossProbesCheck(), "the cross probes must match the probe/face structure");
 
 const int num_threads = std::max(1, int(std::thread::hardware_concurrency()));
 
@@ -184,7 +242,8 @@ void BuildPairModel() {
 
 
 // probe_slice[sym][j] = the slice that answers probe j at witness sym
-std::array<std::array<uint8_t, kNumProbes>, corner::kNumSym> probe_slice{};
+// (j over the 6 matching probes, then the 6 cross face pairs)
+std::array<std::array<uint8_t, kNumHeurProbes>, corner::kNumSym> probe_slice{};
 
 
 void InitProbeTables() {
@@ -225,6 +284,34 @@ void InitProbeTables() {
                 LOG_CRITICAL("joint probe closure violated");
             }
             probe_slice[s][j] = uint8_t(slice);
+        }
+    }
+    for (int t = 0; t < kNumCrossProbes; t++) {
+        const CrossProbe cp = GetCrossProbe(t);
+        probe_home[kNumProbes + t] = PackPair(cp.edge_a, 0, cp.edge_b, 0);
+        // the cross home cfg must match the one assembled from the solved
+        // state's matching cfgs
+        if (CrossPairCfg(kSolvedState, t) != probe_home[kNumProbes + t]) {
+            LOG_CRITICAL("joint cross probe home cfg does not match the solved state");
+        }
+        for (int s = 0; s < corner::kNumSym; s++) {
+            int ga = edge_slot_g[s][cp.edge_a];
+            int gb = edge_slot_g[s][cp.edge_b];
+            if (ga > gb) {
+                std::swap(ga, gb);
+            }
+            int slice = -1;
+            for (int f = 0; f < kNumSlices; f++) {
+                if (int(kFacePairs[f].first) == ga &&
+                    int(kFacePairs[f].second) == gb) {
+                    slice = f;
+                    break;
+                }
+            }
+            if (slice < 0) {
+                LOG_CRITICAL("joint cross probe closure violated");
+            }
+            probe_slice[s][kNumProbes + t] = uint8_t(slice);
         }
     }
 }
@@ -435,14 +522,15 @@ void BuildDerivedTables() {
             uint32_t k = 0;
             for (int pair = 0; pair < 9; pair++) {
                 const uint32_t packed0 =
-                    corner::slot_move[sigma][kRotNewToStd[2 * pair]];
+                    corner::slot_move[sigma][RotNewStdMap(uint8_t(2 * pair))];
                 if (packed0 == corner::kIllegalMove) {
                     continue;  // the whole pair is illegal at this slot
                 }
                 for (int d = 0; d < 2; d++) {
                     const uint32_t packed =
                         d == 0 ? packed0
-                               : corner::slot_move[sigma][kRotNewToStd[2 * pair + 1]];
+                               : corner::slot_move[sigma]
+                                     [RotNewStdMap(uint8_t(2 * pair + 1))];
                     if (packed == corner::kIllegalMove) {
                         LOG_CRITICAL("joint row layout: pair legality violated");
                     }
@@ -478,7 +566,7 @@ void BuildDerivedTables() {
     // the tiny tables
     edge_change.assign(kNumRot, {});
     for (int r = 0; r < kNumRot; r++) {
-        const int rs = kRotNewToStd[r];
+        const int rs = RotNewStdMap(uint8_t(r));
         for (int j = 0; j < kNumProbes; j++) {
             for (uint32_t cfg = 0; cfg < kPairCfg; cfg++) {
                 edge_change[r][j][cfg] = pair_trans[rs][cfg];
@@ -487,7 +575,7 @@ void BuildDerivedTables() {
     }
     edge_rel.assign(corner::kNumSym, {});
     for (int sym = 0; sym < corner::kNumSym; sym++) {
-        for (int j = 0; j < kNumProbes; j++) {
+        for (int j = 0; j < kNumHeurProbes; j++) {
             const uint16_t slice_base = uint16_t(probe_slice[sym][j] * kPairCfg);
             for (uint32_t cfg = 0; cfg < kPairCfg; cfg++) {
                 edge_rel[sym][j][cfg] = uint16_t(slice_base + pair_conj[sym][cfg]);
@@ -506,7 +594,7 @@ void BuildDerivedTables() {
             inv[corner::conj_rot[size_t(sym) * kNumRot + r]] = uint8_t(r);
         }
         for (int c = 0; c < kNumRot; c++) {
-            rot_change[sym][c] = kRotStdToNew[inv[kRotNewToStd[c]]];
+            rot_change[sym][c] = RotNewStdMap(inv[RotNewStdMap(uint8_t(c))]);
         }
     }
 }
@@ -563,7 +651,7 @@ void LightCheck() {
         }
         const Frame walked = FrameAfterMoves(moves);
         const Frame descended = RootFrame(end_state);
-        for (int j = 0; j < kNumProbes; j++) {
+        for (int j = 0; j < kNumHeurProbes; j++) {
             if (descended.value[j] != walked.value[j]) {
                 LOG_CRITICAL("joint frame check failed: probe", j, "walked",
                              walked.value[j], "descended", descended.value[j]);
@@ -578,7 +666,7 @@ void LightCheck() {
 // ==================== the runtime ====================
 
 bool RotateState(State& state, uint8_t rot) {
-    const uint8_t demo_rot = kRotStdToNew[rot];
+    const uint8_t demo_rot = RotNewStdMap(rot);
     const uint32_t base = row_index[state.corner_slot];
     for (uint32_t i = 0; i < kNumRot; i++) {
         const RowEntry ch = RowDecode(base, state.corner_sym, i);
@@ -597,7 +685,7 @@ bool RotateState(State& state, uint8_t rot) {
 
 
 bool Rotate(State& state, Frame& frame, uint8_t rot) {
-    const uint8_t demo_rot = kRotStdToNew[rot];
+    const uint8_t demo_rot = RotNewStdMap(rot);
     const uint32_t base = row_index[state.corner_slot];
     for (uint32_t i = 0; i < kNumRot; i++) {
         const RowEntry ch = RowDecode(base, state.corner_sym, i);
@@ -644,13 +732,14 @@ inline uint8_t ProbeResidue(uint32_t slot, uint8_t sym, uint16_t cfg, int j) {
 
 Frame RootFrame(const State& state) {
     Frame result{};
-    for (int j = 0; j < kNumProbes; j++) {
+    for (int j = 0; j < kNumHeurProbes; j++) {
         // per probe, follow residue-decreasing children down to the solved
         // joint state (the raw joint graph is undirected, so this always
         // succeeds); the step count is the probe's exact distance
         uint32_t slot = state.corner_slot;
         uint8_t sym = state.corner_sym;
-        uint16_t cfg = state.pairs[j];
+        uint16_t cfg = j < kNumProbes ? state.pairs[j]
+                                      : CrossPairCfg(state, j - kNumProbes);
         uint8_t r = ProbeResidue(slot, sym, cfg, j);
         int steps = 0;
         while (!(slot == 0 && sym == 0 && cfg == probe_home[j])) {
@@ -666,7 +755,10 @@ Frame RootFrame(const State& state) {
                     next_slot = slot_image_flag[next_slot][sc >> 3];
                 }
                 const uint8_t demo_rot = rot_change[sym][conj];
-                const uint16_t next_cfg = edge_change[demo_rot][j][cfg];
+                // the pair transition (the edge_change rows are identical
+                // for every probe - the piece level transition does not
+                // depend on which pair is tracked)
+                const uint16_t next_cfg = edge_change[demo_rot][j < kNumProbes ? j : 0][cfg];
                 const uint8_t bits = ProbeResidue(next_slot, next_sym, next_cfg, j);
                 if (bits == uint8_t((r + 2) % 3)) {
                     slot = next_slot;
