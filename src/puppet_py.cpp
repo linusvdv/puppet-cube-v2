@@ -10,7 +10,6 @@
 
 #include "corner.hpp"
 #include "duplicate_rotations.hpp"
-#include "edge.hpp"
 #include "joint.hpp"
 #include "logger.hpp"
 #include "position_input.hpp"
@@ -23,7 +22,6 @@
 
 #ifdef USE_CUDA
 #include "corner_bridge.hpp"
-#include "edge_bridge.hpp"
 #include "joint_bridge.hpp"
 #include "info_bridge.hpp"
 #include "leaf_search_bridge.hpp"
@@ -93,7 +91,6 @@ void Initialize (const std::vector<std::string>& arguments) {
         }
     }
     RotationInit();
-    edge::Init();
     corner::Init();
     joint::Init();
     tablebase::Init();
@@ -102,8 +99,6 @@ void Initialize (const std::vector<std::string>& arguments) {
 
     #ifdef USE_CUDA
     if (Settings::UseCuda()) {
-        LOG_EXTRA("Start Edge Precomputation Uploading to Device");
-        edge::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Corner Precomputation Uploading to Device");
         corner::UploadPrecomputationToDevice();
         LOG_EXTRA("Start Joint Heuristic Uploading to Device");
@@ -185,8 +180,9 @@ py::object ConvertPositionBinding (const std::vector<PlacementTuple>& corners, c
         return py::make_tuple(false, py::none(), result.error, result.message);
     }
     const State& state = result.state;
-    return py::make_tuple(true, py::make_tuple(state.edge_pos, state.corner_slot, state.corner_sym,
-                                               state.edge_orient, state.edge_sym),
+    return py::make_tuple(true, py::make_tuple(state.corner_slot, state.corner_sym,
+                                               state.pairs[0], state.pairs[1], state.pairs[2],
+                                               state.pairs[3], state.pairs[4], state.pairs[5]),
                           result.error, result.message);
 }
 
@@ -215,20 +211,29 @@ void SolvePosition (const std::vector<PlacementTuple>& corners, const std::vecto
 // the internal state reached from a start state (the solved state if none is
 // given) after applying the moves (rotation indices); used to test the
 // conversion of user input positions
-std::array<uint32_t, 5> StateAfterMoves (const std::vector<uint8_t>& moves, const py::object& start_state) {
+std::array<uint32_t, 8> StateAfterMoves (const std::vector<uint8_t>& moves, const py::object& start_state) {
     if (!initialized) {
         throw std::runtime_error("puppetpy is not initialized - call initialize first");
     }
     State state = kSolvedState;
     if (!start_state.is_none()) {
-        std::array<uint32_t, 5> fields = start_state.cast<std::array<uint32_t, 5>>();
-        state = State{fields[0], fields[1], uint8_t(fields[2]), uint16_t(fields[3]), uint8_t(fields[4])};
+        std::array<uint32_t, 8> fields = start_state.cast<std::array<uint32_t, 8>>();
+        state.corner_slot = fields[0];
+        state.corner_sym = uint8_t(fields[1]);
+        for (int j = 0; j < kNumProbes; j++) {
+            state.pairs[j] = uint16_t(fields[2+j]);
+        }
     }
     for (uint8_t rot : moves) {
-        corner::Rotate(state.corner_slot, state.corner_sym, rot);
-        edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rot);
+        joint::RotateState(state, rot);
     }
-    return {state.edge_pos, state.corner_slot, state.corner_sym, state.edge_orient, state.edge_sym};
+    std::array<uint32_t, 8> out{};
+    out[0] = state.corner_slot;
+    out[1] = state.corner_sym;
+    for (int j = 0; j < kNumProbes; j++) {
+        out[2+j] = state.pairs[j];
+    }
+    return out;
 }
 
 

@@ -9,7 +9,6 @@
 
 #include "corner.hpp"
 #include "cube.hpp"
-#include "edge.hpp"
 #include "joint.hpp"
 #include "logger.hpp"
 #include "rotation.hpp"
@@ -44,7 +43,7 @@ void SolutionTB(std::vector<Rotations>& tb_rotations, int tb_layer, State state)
             }
             State next_state = state;
             corner::Rotate(next_state.corner_slot, next_state.corner_sym, rotation);
-            edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rotation);
+            joint::RotatePairs(next_state, rotation);
             if (tablebase::Contains(next_state, layer)) {
                 state = next_state;
                 tb_rotations[tb_rotations.size()-layer-1] = Rotations(rotation);
@@ -74,7 +73,7 @@ void SolutionSearch(std::vector<Rotations>& search_rotations, int depth, State s
             }
             State next_state = cur_state;
             corner::Rotate(next_state.corner_slot, next_state.corner_sym, rotation);
-            edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, rotation);
+            joint::RotatePairs(next_state, rotation);
             transposition_table::InTT in_tt = transposition_table::Contains(next_state, 2*(depth-1));
             if (in_tt == transposition_table::InTT::kFalse) {
                 continue;
@@ -85,7 +84,7 @@ void SolutionSearch(std::vector<Rotations>& search_rotations, int depth, State s
                 while (last_depth > temp_depth) {
                     uint8_t to_rotation = visited[cur_state];
                     corner::Rotate(cur_state.corner_slot, cur_state.corner_sym, GetRevRotation(to_rotation));
-                    edge::Rotate(cur_state.edge_pos, cur_state.edge_sym, cur_state.edge_orient, GetRevRotation(to_rotation));
+                    joint::RotatePairs(cur_state, GetRevRotation(to_rotation));
                     search_rotations[temp_depth] = Rotations(GetRevRotation(to_rotation));
                     temp_depth++;
                 }
@@ -146,28 +145,26 @@ void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
         const joint::RowEntry entry = joint::RowDecode(row_base, node.state.corner_sym, i);
         more = entry.conj != kNumRot-1;
 
-        State next_state = node.state;
-        next_state.corner_slot = entry.slot;
-        next_state.corner_sym = entry.sym;
-        edge::Rotate(next_state.edge_pos, next_state.edge_sym, next_state.edge_orient, entry.std_rot);
+        SearchNode next_node{};
+        next_node.depth = uint8_t(cur_depth+1);
+        joint::StateUpdate(node.state, entry, next_node.state);
         num_positions_search++;
 
         // already visited
         // if not insert this position
-        if (transposition_table::Contains(next_state, 2*(cur_depth+1)) == transposition_table::InTT::kTrue) {
+        if (transposition_table::Contains(next_node.state, 2*(cur_depth+1)) == transposition_table::InTT::kTrue) {
             continue;
         }
 
-        SearchNode next_node{next_state, {}, uint8_t(cur_depth+1)};
-        joint::FrameUpdate(node.frame, next_node.frame, entry.demo_rot, entry.slot, entry.sym);
+        joint::FrameUpdate(next_node.state, node.frame, entry, next_node.frame);
         const uint8_t max_heuristic = joint::MaxHeuristic(next_node.frame);
 
         // in tablebase
-        if (max_heuristic <= Settings::GetTBDepth() && tablebase::Contains(next_state)) {
+        if (max_heuristic <= Settings::GetTBDepth() && tablebase::Contains(next_node.state)) {
             {
                 std::lock_guard<std::mutex> lock(shared_leaf_states.mtx);
                 if (!shared_leaf_solution.finished.load(std::memory_order_relaxed)) {
-                    shared_leaf_solution.state = next_state;
+                    shared_leaf_solution.state = next_node.state;
                     shared_leaf_solution.finished.store(true, std::memory_order_release);
                     shared_leaf_states.cv.notify_all();
                 }
@@ -189,7 +186,7 @@ void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
             depth - cur_depth - 1 - Settings::GetTBDepth() < 16 &&  // fits in the rotation registers
             cur_depth + 1 > 4 &&  // more than 5 moves need to be already made
             depth - cur_depth - 1 - Settings::GetTBDepth() < 10) { // this value can be tweeked to have more cpu calculation needed
-            if (transposition_table::InsertLeaf(next_state, depth - cur_depth)) {
+            if (transposition_table::InsertLeaf(next_node.state, depth - cur_depth)) {
                 continue;
             }
 
@@ -210,7 +207,7 @@ void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
         }
 
         // insert into visited_search
-        transposition_table::Insert(next_state, 2*(cur_depth+1));
+        transposition_table::Insert(next_node.state, 2*(cur_depth+1));
 
 
         // Do further DFS
@@ -409,8 +406,7 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
     if (Logger::GetLoggerLevel() >= LoggerLevel::kExtra) { // test if the solution works
         State test_state = start_state;
         for (Rotations rotation : solution_rotations) {
-            corner::Rotate(test_state.corner_slot, test_state.corner_sym, uint8_t(rotation));
-            edge::Rotate(test_state.edge_pos, test_state.edge_sym, test_state.edge_orient, uint8_t(rotation));
+            joint::RotateState(test_state, uint8_t(rotation));
         }
         if (test_state != kSolvedState) {
             LOG_WARNING("Not correct solution!");

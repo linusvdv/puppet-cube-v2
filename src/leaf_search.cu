@@ -17,8 +17,6 @@
 #include "cube.hpp"
 #include "duplicate_rotations.hpp"
 #include "duplicate_rotations.cuh"
-#include "edge.cuh"
-#include "edge.hpp"
 #include "joint.cuh"
 #include "joint.hpp"
 #include "logger.hpp"
@@ -49,16 +47,6 @@ __constant__ uint8_t tb_depth;
 __constant__ uint64_t duplicate_rotations_constmem[kDuplicateRotationDataSize];
 
 
-__device__ inline void DRevRotation(uint8_t& rotation) {
-    if (rotation % 2 == 0) {
-        rotation += 1;
-    }
-    else {
-        rotation -= 1;
-    }
-}
-
-
 __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
                                    State* d_states,
                                    joint::Frame* d_frames,
@@ -83,7 +71,7 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
 
     // state
     State state = d_states[index];
-    if (state.edge_pos == (uint32_t)-1) {
+    if (state.corner_slot == kNonLegalSlot) {
         return;
     }
 
@@ -126,8 +114,10 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
         }
 
         // no rotation left at this level -> undo the rotation done one level below
-        // (the frame is recovered backwards: the parent's exact values from
-        // the child's and the residue at the restored parent state)
+        // (the parent node is recovered backwards from the child: the corner
+        // through the inverse rotation, the pairs through the inverse pair
+        // transition and the frame values through the mod-3 residue at the
+        // restored parent - the resumable per-thread state carries no stack)
         if (cursor >= kNumRot) {
             // the whole dfs is finished
             if (reg_rotations.idx == 0) {
@@ -135,12 +125,7 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
             }
             EntriesSet(reg_rotations, 0);
             reg_rotations.idx--;
-            uint8_t back_rotation = RotationsAt(reg_rotations)-1;
-            DRevRotation(back_rotation);
-            corner::DRotate(state.corner_slot, state.corner_sym, back_rotation);
-            edge::DRotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
-            joint::DFrameRevert(frame, frame, joint::kDRotStdToNew[back_rotation],
-                                state.corner_slot, state.corner_sym);
+            joint::DRevertNode(state, frame, RotationsAt(reg_rotations)-1);
             continue;
         }
 
@@ -149,7 +134,7 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
         // real rotation, the frame the joint heuristic
         const uint32_t row_base = joint::d_row_index[state.corner_slot];
         const joint::DRowEntry entry = joint::DRowDecode(row_base, state.corner_sym, cursor);
-        EntriesSet(reg_rotations, entry.conj == kNumRot-1 ? kNumRot : uint8_t(cursor + 1));
+        EntriesSet(reg_rotations, entry.conj == kNumRot-1 ? uint8_t(kNumRot) : uint8_t(cursor + 1));
         const uint8_t rotation = entry.std_rot;
 
         if (reg_rotations.idx > 0) {
@@ -158,40 +143,29 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
             }
         }
 
-        // only edge rotation
-        uint32_t prev_edge_pos = state.edge_pos;
-        uint16_t prev_edge_orient = state.edge_orient;
-        uint8_t prev_edge_sym = state.edge_sym;
-        uint32_t prev_corner_slot = state.corner_slot;
-        uint8_t prev_corner_sym = state.corner_sym;
-        edge::DRotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
-        state.corner_slot = entry.slot;
-        state.corner_sym = entry.sym;
-
-        // the joint heuristic of the child (recovered from this node's frame)
+        // the child node (a local - a pruned child is simply discarded, the
+        // committed node survives the kernel launch)
+        State child_state;
+        joint::DStateUpdate(state, entry, child_state);
         joint::Frame child_frame;
-        joint::DFrameUpdate(frame, child_frame, entry.demo_rot, entry.slot, entry.sym);
+        joint::DFrameUpdate(child_state, frame, entry, child_frame);
         uint8_t max_heuristic = 0;
         #pragma unroll
-        for (int j = 0; j < joint::kNumProbes; j++) {
+        for (int j = 0; j < kNumProbes; j++) {
             max_heuristic = max(max_heuristic, child_frame.value[j]);
         }
         num_position_thread++;
 
         if (max_heuristic + reg_rotations.idx + 1 + starting_depth >= cur_depth) {
             // not possible to solve the next state with the current depth
-            state.edge_pos = prev_edge_pos;
-            state.edge_orient = prev_edge_orient;
-            state.edge_sym = prev_edge_sym;
-            state.corner_slot = prev_corner_slot;
-            state.corner_sym = prev_corner_sym;
             continue;
         }
 
+        state = child_state;
+        frame = child_frame;
         RotationsSet(reg_rotations, rotation+1);
         reg_rotations.idx++;
         EntriesSet(reg_rotations, 0);
-        frame = child_frame;
 
         // in tablebase -> found a solution
         if (max_heuristic <= tb_depth && tablebase::DContains(state)) {
@@ -230,7 +204,7 @@ __global__ void GetNewStates(SearchNode* d_position_queue, const int32_t* d_pos_
 
     // still has stuff to do
     RegRotations reg_rotations = d_reg_rotations[index];
-    if (d_states[index].edge_pos != (uint32_t)-1) {
+    if (d_states[index].corner_slot != kNonLegalSlot) {
         const uint8_t cursor = EntriesAt(reg_rotations);
         if (reg_rotations.idx > reg_rotations.finish_idx ||
                 (reg_rotations.idx == reg_rotations.finish_idx && cursor < reg_rotations.finish_entry)) {
@@ -292,7 +266,7 @@ __global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, j
         return;
     }
     State state_start = d_state[index];
-    if (state_start.edge_pos == (uint32_t)-1) {
+    if (state_start.corner_slot == kNonLegalSlot) {
         return;
     }
     joint::Frame frame_start = d_frames[index];
@@ -305,8 +279,8 @@ __global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, j
 
     uint8_t starting_depth = d_starting_depths[index];
 
-    // get to the position where you should split (the frame is recovered
-    // backwards alongside the state)
+    // get to the position where you should split (the parent node is
+    // recovered backwards alongside the way)
     while (true) {
         EntriesSet(reg_rotations, 0);
         reg_rotations.idx--;
@@ -317,12 +291,7 @@ __global__ void SplitMixStates (RegRotations* d_reg_rotations, State* d_state, j
             return;
         }
         // reverse rotation
-        uint8_t cur_rotation = RotationsAt(reg_rotations)-1;
-        DRevRotation(cur_rotation);
-        corner::DRotate(state_start.corner_slot, state_start.corner_sym, cur_rotation);
-        edge::DRotate(state_start.edge_pos, state_start.edge_sym, state_start.edge_orient, cur_rotation);
-        joint::DFrameRevert(frame_start, frame_start, joint::kDRotStdToNew[cur_rotation],
-                            state_start.corner_slot, state_start.corner_sym);
+        joint::DRevertNode(state_start, frame_start, RotationsAt(reg_rotations)-1);
 
         if (reg_rotations.idx <= reg_rotations.finish_idx) {
             break;
@@ -586,9 +555,9 @@ void DeviceLeafManager (int gpu_idx, SharedSearch& shared_search, SharedLeafStat
                     if (reg_rotations.idx == -1) {
                         break;
                     }
-                    uint8_t rotation = GetRevRotation(RotationsAt(reg_rotations)-1);
-                    corner::Rotate(state.corner_slot, state.corner_sym, rotation);
-                    edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
+                    const uint8_t made_rotation = RotationsAt(reg_rotations)-1;
+                    corner::Rotate(state.corner_slot, state.corner_sym, GetRevRotation(made_rotation));
+                    joint::RevertPairs(state, made_rotation);
                 }
             }
         }

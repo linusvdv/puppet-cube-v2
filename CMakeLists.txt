@@ -106,7 +106,7 @@ endif()
 # - ON
 # - OFF
 
-option(REDUCE_MEMORY "Reduced memory edge heuristic (slower)" OFF)
+option(REDUCE_MEMORY "Smaller default transposition table" OFF)
 
 if(BUILD_WEB)
     set(REDUCE_MEMORY ON)
@@ -133,7 +133,6 @@ set(PUPPET_CORE_SOURCES
     src/duplicate_rotations.cpp
     src/transposition_table.cpp
     src/rotation.cpp
-    src/edge.cpp
     src/corner.cpp
     src/joint.cpp
     src/position_input.cpp
@@ -151,7 +150,6 @@ if(NOT BUILD_WEB)
 
         target_sources(PuppetCubeV2 PRIVATE
             src/corner.cu
-            src/edge.cu
             src/info.cu
             src/joint.cu
             src/leaf_search.cu
@@ -285,7 +283,6 @@ if(BUILD_PYTHON)
     if(USE_CUDA)
         target_sources(puppetpy PRIVATE
             src/corner.cu
-            src/edge.cu
             src/info.cu
             src/joint.cu
             src/leaf_search.cu

@@ -1,6 +1,6 @@
 #pragma once
 
 
-namespace edge {
+namespace joint {
 void UploadPrecomputationToDevice();
 }

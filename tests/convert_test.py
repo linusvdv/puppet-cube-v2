@@ -83,7 +83,7 @@ def main():
         assert tuple(state) == tuple(expected), \
             f"run {run_idx}: converted state {tuple(state)} != solver state {tuple(expected)}"
         print(f"run {run_idx}: {len(scramble.moves)} moves -> state matches "
-              f"(edge_pos={state[0]}, corner_pos={state[1]}, sym={state[4]})")
+              f"(corner_slot={state[0]}, corner_sym={state[1]}, pairs={list(state[2:])})")
 
     print("== error cases ==")
     corners, edges, _ = last
@@ -92,7 +92,7 @@ def main():
     cube = VisualCube()
     corners0, edges0 = placements_from_visual_cube(cube)
     ok, state, error, message = puppetpy.convert_position(corners0, edges0)
-    assert ok and tuple(state) == (0, 0, 0, 0, 0), f"solved cube: {ok} {state} {error} {message}"
+    assert ok and tuple(state) == (0, 0, 14, 46, 152, 184, 276, 414), f"solved cube: {ok} {state} {error} {message}"
     print("solved cube -> solved state")
 
     # one flipped edge (its two stickers swap faces) breaks the orientation parity
@@ -164,7 +164,7 @@ def main():
             puppetpy.solve_position(corners_mix, edges_mix, lambda e: events.append(e))
             solution = next(e for e in events if str(e.kind) == "SearchEventKind.SOLUTION")
             final = puppetpy.state_after_moves(solution.moves, list(state))
-            assert tuple(final) == (0, 0, 0, 0, 0), \
+            assert tuple(final) == (0, 0, 14, 46, 152, 184, 276, 414), \
                 f"runs {i}/{j}: solution of depth {solution.depth} does not solve the position"
             solved_cnt += 1
             print(f"edges of run {i} + corners of run {j}: solved with depth {solution.depth}")

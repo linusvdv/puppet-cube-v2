@@ -1,0 +1,703 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "corner.hpp"
+#include "cube.hpp"
+#include "joint.hpp"
+#include "logger.hpp"
+#include "piece_geometry.hpp"
+#include "rotation.hpp"
+#include "utils.hpp"
+
+
+namespace joint {
+
+// ==================== the runtime tables ====================
+// All slot ids are MODULE slots (the corner module's BFS discovery order);
+// only the physical row layout uses the renumbered order (below), and
+// row_index hides it.
+
+std::vector<uint32_t> corner_change;
+std::vector<uint32_t> row_index;
+std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
+std::vector<std::array<uint32_t, kRowWords>> heuristic;
+std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;  // [demo rot][probe]
+std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_rel;     // [sym][probe]
+std::vector<std::array<uint8_t, 32>> sym_change;          // [sym][change]
+std::vector<std::array<uint8_t, 18>> rot_change;          // [sym][conj demo rot]
+std::array<uint16_t, kNumProbes> probe_home{};
+
+
+namespace {
+
+constexpr int kNumEdges = 12;
+constexpr uint64_t kExpectedJoint = uint64_t(11382336) * kPairCfg;
+
+// the 12 face pairs (slice order): the E+D+ parallel orbit, then E+D-
+constexpr std::array<std::pair<uint8_t, uint8_t>, kNumSlices> kFacePairs{{
+    {0, 3}, {0, 8}, {1, 2}, {1, 9}, {4, 5}, {4, 6},
+    {2, 10}, {3, 11}, {5, 7}, {6, 7}, {8, 11}, {9, 10},
+}};
+
+const int num_threads = std::max(1, int(std::thread::hardware_concurrency()));
+
+
+template <class F>
+void ParallelFor(uint64_t items, uint64_t chunk, F&& fn) {
+    const uint64_t num_chunks = (items + chunk - 1) / chunk;
+    const int t = int(std::min<uint64_t>(num_threads, num_chunks));
+    std::atomic<uint64_t> next{0};
+    std::vector<std::jthread> pool;
+    for (int i = 0; i < t; i++) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const uint64_t c = next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= num_chunks) {
+                    return;
+                }
+                fn(c * chunk, std::min(items, c * chunk + chunk));
+            }
+        });
+    }
+    pool.clear();
+}
+
+
+// ==================== the pair model ====================
+// The piece level model of the tracked pairs (the same conventions as the
+// exhaustive study): a cfg is (slot, marker) of the first tracked edge x
+// (slot, marker) of the second, markers over the slot's 2 orientation
+// vectors, the second slot indexed over the 11 remaining slots.
+
+std::array<std::array<uint16_t, 24>, kNumRot> edge_trans{};         // [std rot][cell]
+std::array<std::array<uint8_t, kNumEdges>, corner::kNumSym> edge_slot_g{}; // [g][slot]
+std::array<std::array<uint16_t, kPairCfg>, kNumRot> pair_trans{};   // [std rot][cfg]
+std::array<std::array<uint16_t, kPairCfg>, corner::kNumSym> pair_conj{};   // [g][cfg]
+
+
+void BuildPairModel() {
+    piece_geometry::EdgeSymmetryData ed = piece_geometry::BuildEdgeSymmetryData();
+
+    for (int rot = 0; rot < kNumRot; rot++) {
+        for (int pos = 0; pos < kNumEdges; pos++) {
+            const uint8_t np = ed.idx_piece_rot[rot][pos];
+            for (int mk = 0; mk < 2; mk++) {
+                if (np == pos) {
+                    edge_trans[rot][pos * 2 + mk] = uint16_t(pos * 2 + mk);
+                    continue;
+                }
+                const Vec3i d = ed.idx_to_xyz_orient[pos][mk];
+                const Vec3i nd = MatVecMul(idx_to_rot_rep[rot].matrix, d);
+                edge_trans[rot][pos * 2 + mk] =
+                    uint16_t(np * 2 + ed.xyz_to_idx_orient[np].at(nd));
+            }
+        }
+    }
+    for (int rot = 0; rot < kNumRot; rot++) {  // marker parity invariant
+        uint16_t v = 0;
+        for (int t = 0; t < kNumEdges; t++) {
+            const uint16_t e2 = edge_trans[rot][t * 2];
+            v |= uint16_t(e2 & 1) << (e2 >> 1);
+        }
+        if (std::popcount(v) % 2 != 0) {
+            LOG_CRITICAL("joint pair model: odd marker flips under a rotation");
+        }
+    }
+
+    std::array<Mat3i, corner::kNumSym> sym_mat{};
+    {
+        Mat3i identity = {};
+        identity[0][0] = identity[1][1] = identity[2][2] = 1;
+        Mat3i plane = {{{1, 0, 0}, {0, 0, 1}, {0, 1, 0}}};
+        Mat3i cycle = {{{0, 1, 0}, {0, 0, 1}, {1, 0, 0}}};
+        Mat3i cur_plane = identity;
+        for (int i = 0; i < 2; i++) {
+            Mat3i cur_cycle = identity;
+            for (int j = 0; j < 3; j++) {
+                sym_mat[i * 3 + j] = MatMul(cur_cycle, cur_plane);
+                cur_cycle = MatMul(cur_cycle, cycle);
+            }
+            cur_plane = MatMul(cur_plane, plane);
+        }
+    }
+    for (int s = 0; s < corner::kNumSym; s++) {
+        std::array<bool, kNumEdges> seen{};
+        for (int t = 0; t < kNumEdges; t++) {
+            const uint8_t gt =
+                ed.xyz_to_idx_pos[MatVecMul(sym_mat[s], ed.idx_to_xyz_pos[t])];
+            edge_slot_g[s][t] = gt;
+            if (seen[gt]) {
+                LOG_CRITICAL("joint pair model: edge slot relabeling not injective");
+            }
+            seen[gt] = true;
+        }
+    }
+    for (int rot = 0; rot < kNumRot; rot++) {
+        for (uint32_t idx = 0; idx < kPairCfg; idx++) {
+            const int a = int(idx) / 22;
+            const int t = int(idx) % 22;
+            const int s1 = a >> 1;
+            const int o1 = a & 1;
+            const int t2 = t >> 1;
+            const int o2 = t & 1;
+            const int s2 = t2 + int(t2 >= s1);
+            const uint16_t na = edge_trans[rot][s1 * 2 + o1];
+            const uint16_t nb = edge_trans[rot][s2 * 2 + o2];
+            if (na / 2 == nb / 2) {
+                LOG_CRITICAL("joint pair model: pair transition slot collision");
+            }
+            pair_trans[rot][idx] = PackPair(na / 2, na % 2, nb / 2, nb % 2);
+        }
+    }
+    for (int s = 0; s < corner::kNumSym; s++) {
+        for (uint32_t idx = 0; idx < kPairCfg; idx++) {
+            const int a = int(idx) / 22;
+            const int t = int(idx) % 22;
+            const int s1 = a >> 1;
+            const int o1 = a & 1;
+            const int t2 = t >> 1;
+            const int o2 = t & 1;
+            const int s2 = t2 + int(t2 >= s1);
+            // the orbit identity's relabel: slots relabeled by g, marker
+            // indices PRESERVED (validated pointwise in orbit_identity_test)
+            pair_conj[s][idx] = PackPair(edge_slot_g[s][s1], o1, edge_slot_g[s][s2], o2);
+        }
+    }
+    for (int rot = 0; rot < kNumRot; rot++) {
+        const int rev = int(GetRevRotation(uint8_t(rot)));
+        for (uint32_t i = 0; i < kPairCfg; i++) {
+            if (pair_trans[rev][pair_trans[rot][i]] != i) {
+                LOG_CRITICAL("joint pair model: pair_trans inverse mismatch");
+            }
+        }
+    }
+}
+
+
+// probe_slice[sym][j] = the slice that answers probe j at witness sym
+std::array<std::array<uint8_t, kNumProbes>, corner::kNumSym> probe_slice{};
+
+
+void InitProbeTables() {
+    {
+        std::array<bool, kNumEdges> covered{};
+        for (const auto& [a, b] : kProbes) {
+            covered[a] = covered[b] = true;
+        }
+        for (bool c : covered) {
+            if (!c) {
+                LOG_CRITICAL("joint probe matching does not cover all 12 edges");
+            }
+        }
+    }
+    for (int j = 0; j < kNumProbes; j++) {
+        const auto [a, b] = kProbes[j];
+        probe_home[j] = PackPair(a, 0, b, 0);
+        // tie the runtime table to the compile time solved state (the BFS
+        // seeds and the state's kSolvedState must agree on the home cfgs)
+        if (probe_home[j] != kSolvedState.pairs[j]) {
+            LOG_CRITICAL("joint probe home cfg does not match the solved state");
+        }
+        for (int s = 0; s < corner::kNumSym; s++) {
+            int ga = edge_slot_g[s][a];
+            int gb = edge_slot_g[s][b];
+            if (ga > gb) {
+                std::swap(ga, gb);
+            }
+            int slice = -1;
+            for (int t = 0; t < kNumSlices; t++) {
+                if (int(kFacePairs[t].first) == ga &&
+                    int(kFacePairs[t].second) == gb) {
+                    slice = t;
+                    break;
+                }
+            }
+            if (slice < 0) {
+                LOG_CRITICAL("joint probe closure violated");
+            }
+            probe_slice[s][j] = uint8_t(slice);
+        }
+    }
+}
+
+
+// ==================== the joint BFS + the slices ====================
+// For each of the 12 face pairs a full BFS over (slot, sym, pair cfg) -
+// 1,922,856 x 6 x 528 states, one byte each - then the sym=0 rows are the
+// slice (the pointwise orbit identity: d_t(X, e) = d_{g(t)}(gXg^-1,
+// relabel_g(e)) - validated in statistics/orbit_identity_test.cpp), packed
+// mod 3 into the heuristic rows. Only this packed table is persisted.
+
+std::unique_ptr<uint8_t[]> raw_dist;  // [(slot*6 + sym)*528 + cfg]
+
+
+int RunRawBfs(uint8_t a, uint8_t b) {
+    const uint16_t home = PackPair(a, 0, b, 0);
+    const uint64_t size = uint64_t(corner::kNumSlots) * 6 * kPairCfg;
+    ParallelFor(size, 32ull << 20, [&](uint64_t lo, uint64_t hi) {
+        std::memset(raw_dist.get() + lo, 255, hi - lo);
+    });
+    raw_dist[uint64_t(0) * 6 * kPairCfg + home] = 0;  // the solved slot is 0
+    int level = 0;
+    for (;; level++) {
+        std::atomic<uint64_t> found{0};
+        const uint64_t pattern = 0x0101010101010101ull * uint64_t(uint8_t(level));
+        ParallelFor(corner::kNumSlots, 192, [&](uint64_t lo, uint64_t hi) {
+            uint64_t local_found = 0;
+            uint16_t list[kPairCfg];
+            for (uint64_t slot = lo; slot < hi; slot++) {
+                for (int sym = 0; sym < 6; sym++) {
+                    const uint64_t base = (slot * 6 + uint64_t(sym)) * kPairCfg;
+                    uint32_t cnt = 0;
+                    for (uint32_t w = 0; w < kPairCfg / 8; w++) {
+                        uint64_t word;
+                        std::memcpy(&word, raw_dist.get() + base + w * 8, 8);
+                        const uint64_t x = word ^ pattern;
+                        if (((x - 0x0101010101010101ull) & ~x &
+                             0x8080808080808080ull) != 0) {
+                            const uint8_t* row = raw_dist.get() + base;
+                            for (uint32_t e = w * 8; e < w * 8 + 8; e++) {
+                                if (row[e] == level) {
+                                    list[cnt++] = uint16_t(e);
+                                }
+                            }
+                        }
+                    }
+                    if (cnt == 0) {
+                        continue;
+                    }
+                    for (int rot = 0; rot < kNumRot; rot++) {
+                        uint32_t nslot = uint32_t(slot);
+                        uint8_t nsym = uint8_t(sym);
+                        if (!corner::Rotate(nslot, nsym, uint8_t(rot))) {
+                            continue;
+                        }
+                        uint8_t* nrow = raw_dist.get() +
+                                        (uint64_t(nslot) * 6 + nsym) * kPairCfg;
+                        const uint16_t* tr = pair_trans[rot].data();
+                        const uint8_t nxt = uint8_t(level + 1);
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            const uint16_t e2 = tr[list[i]];
+                            if (nrow[e2] == 255) {
+                                nrow[e2] = nxt;
+                                local_found++;
+                            }
+                        }
+                    }
+                }
+            }
+            if (local_found != 0) {
+                found.fetch_add(local_found, std::memory_order_relaxed);
+            }
+        });
+        LOG_EXTRA("Joint pair", int(a), int(b), "depth", level, ":", found.load());
+        if (found == 0) {
+            return level;
+        }
+        if (level >= 250) {
+            LOG_CRITICAL("joint BFS depth overflow");
+        }
+    }
+}
+
+
+void BuildSlices() {
+    raw_dist = std::make_unique<uint8_t[]>(
+        size_t(uint64_t(corner::kNumSlots) * 6 * kPairCfg));
+    heuristic.assign(corner::kNumSlots, {});
+    for (int j = 0; j < kNumSlices; j++) {
+        const auto [a, b] = kFacePairs[j];
+        const int levels = RunRawBfs(a, b);
+        // the honest slice = the sym=0 rows (stride 3168, 528 bytes/slot)
+        auto slice = std::make_unique<uint8_t[]>(
+            size_t(uint64_t(corner::kNumSlots) * kPairCfg));
+        ParallelFor(corner::kNumSlots, 4096, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t s = lo; s < hi; s++) {
+                std::memcpy(slice.get() + s * kPairCfg,
+                            raw_dist.get() + (s * 6) * kPairCfg, kPairCfg);
+            }
+        });
+        std::atomic<uint64_t> visited{0};
+        ParallelFor(uint64_t(corner::kNumSlots) * 6 * kPairCfg, 1ull << 20,
+                    [&](uint64_t lo, uint64_t hi) {
+                        uint64_t local = 0;
+                        for (uint64_t i = lo; i < hi; i++) {
+                            if (raw_dist[i] != 255) {
+                                local++;
+                            }
+                        }
+                        if (local != 0) {
+                            visited.fetch_add(local, std::memory_order_relaxed);
+                        }
+                    });
+        if (visited != kExpectedJoint) {
+            LOG_CRITICAL("joint BFS reachability mismatch", uint64_t(visited.load()), "/", uint64_t(kExpectedJoint));
+        }
+        // pack into the module-order rows
+        ParallelFor(corner::kNumSlots, 2048, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t s = lo; s < hi; s++) {
+                const uint8_t* row = slice.get() + s * kPairCfg;
+                uint64_t u = uint64_t(j) * kPairCfg;
+                uint32_t* w = heuristic[s].data();
+                for (uint32_t pc = 0; pc < kPairCfg; pc++, u++) {
+                    w[u >> 4] |= uint32_t((row[pc] % 3) << ((u & 15) << 1));
+                }
+            }
+        });
+        LOG_EXTRA("joint slice", j, "(", int(a), int(b), "):", levels, "levels");
+    }
+    raw_dist.reset();
+}
+
+
+// ==================== the derived runtime tables ====================
+// Functions of the corner module + the geometry + the constants - rebuilt
+// at every startup so they can never go stale against the persisted
+// heuristic file. The 16-entry row layout needs every 18-legal slot
+// followed by a <=14-legal slot (its row overflows by 2 into the
+// successor's); the module slot order has 8,552 such conflicts, so the
+// physical rows live in a renumbered order A[0], B[0], A[1], B[1], ...
+// (A = n<=14, B = n==18, C = n==16) and row_index maps the module slot to
+// its row base, absorbing both the renumbering and the +2 displacement.
+
+void BuildDerivedTables() {
+    std::vector<uint8_t> n_legal(corner::kNumSlots);
+    ParallelFor(corner::kNumSlots, 8192, [&](uint64_t lo, uint64_t hi) {
+        for (uint64_t s = lo; s < hi; s++) {
+            int n = 0;
+            for (int c = 0; c < kNumRot; c++) {
+                if (corner::slot_move[s][c] != corner::kIllegalMove) {
+                    n++;
+                }
+            }
+            n_legal[s] = uint8_t(n);
+        }
+    });
+    std::vector<uint32_t> a_list, b_list, c_list;
+    a_list.reserve(corner::kNumSlots);
+    for (uint32_t s = 0; s < corner::kNumSlots; s++) {
+        if (n_legal[s] <= 14) {
+            a_list.push_back(s);
+        } else if (n_legal[s] == 16) {
+            c_list.push_back(s);
+        } else {
+            b_list.push_back(s);
+        }
+    }
+    if (b_list.size() >= a_list.size()) {
+        LOG_CRITICAL("joint row layout: not enough <=14 slots to interleave");
+    }
+    std::vector<uint32_t> demo_to_module;
+    demo_to_module.reserve(corner::kNumSlots);
+    for (size_t i = 0; i < b_list.size(); i++) {
+        demo_to_module.push_back(a_list[i]);
+        demo_to_module.push_back(b_list[i]);
+    }
+    for (size_t i = b_list.size(); i < a_list.size(); i++) {
+        demo_to_module.push_back(a_list[i]);
+    }
+    for (uint32_t s : c_list) {
+        demo_to_module.push_back(s);
+    }
+    std::vector<uint32_t> module_to_demo(corner::kNumSlots, 0);
+    std::vector<uint8_t> displace_bit(corner::kNumSlots, 0);
+    for (uint32_t p = 0; p < corner::kNumSlots; p++) {
+        module_to_demo[demo_to_module[p]] = p;
+        // displaced iff the predecessor's row overflowed (n == 18)
+        displace_bit[p] =
+            uint8_t(p > 0 && n_legal[demo_to_module[p - 1]] == 18);
+    }
+    for (uint32_t p = 0; p < corner::kNumSlots; p++) {
+        if (uint32_t(n_legal[demo_to_module[p]]) + 2u * displace_bit[p] > 18u) {
+            LOG_CRITICAL("joint row layout: packing violation");
+        }
+    }
+
+    // corner_change + row_index: the legal rotations only, pairs ascending,
+    // S' (the highest rotation) last = the row terminator. The entries carry
+    // the MODULE successor slot.
+    corner_change.assign(size_t(kRowArea), 0);
+    row_index.assign(corner::kNumSlots, 0);
+    ParallelFor(corner::kNumSlots, 4096, [&](uint64_t lo, uint64_t hi) {
+        for (uint64_t p = lo; p < hi; p++) {
+            const uint32_t sigma = demo_to_module[p];
+            const uint32_t base = uint32_t(p) * 16 + 2u * displace_bit[p];
+            row_index[sigma] = base;
+            uint32_t k = 0;
+            for (int pair = 0; pair < 9; pair++) {
+                const uint32_t packed0 =
+                    corner::slot_move[sigma][kRotNewToStd[2 * pair]];
+                if (packed0 == corner::kIllegalMove) {
+                    continue;  // the whole pair is illegal at this slot
+                }
+                for (int d = 0; d < 2; d++) {
+                    const uint32_t packed =
+                        d == 0 ? packed0
+                               : corner::slot_move[sigma][kRotNewToStd[2 * pair + 1]];
+                    if (packed == corner::kIllegalMove) {
+                        LOG_CRITICAL("joint row layout: pair legality violated");
+                    }
+                    corner_change[base + k + uint32_t(d)] =
+                        (uint32_t(pair) << 27) |
+                        (((packed >> 22) & 31u) << 22) |
+                        (packed & corner::kSlotIdMask);
+                }
+                k += 2;
+            }
+            if (k != n_legal[sigma] ||
+                (corner_change[base + k - 1] >> 27) != 8) {
+                LOG_CRITICAL("joint row layout: length or terminator mismatch");
+            }
+        }
+    });
+
+    // slot_image_flag: the stabilizer-corrected module slot (h outside the
+    // class stabilizer keeps the zero fill - the module never produces it)
+    slot_image_flag.assign(corner::kNumSlots, {});
+    ParallelFor(corner::kNumSlots, 2048, [&](uint64_t lo, uint64_t hi) {
+        for (uint64_t sigma = lo; sigma < hi; sigma++) {
+            for (int h = 0; h < corner::kNumSym; h++) {
+                const uint32_t next_m = corner::slot_image[sigma][h];
+                if (next_m == corner::kIllegalMove) {
+                    continue;
+                }
+                slot_image_flag[sigma][h] = next_m;
+            }
+        }
+    });
+
+    // the tiny tables
+    edge_change.assign(kNumRot, {});
+    for (int r = 0; r < kNumRot; r++) {
+        const int rs = kRotNewToStd[r];
+        for (int j = 0; j < kNumProbes; j++) {
+            for (uint32_t cfg = 0; cfg < kPairCfg; cfg++) {
+                edge_change[r][j][cfg] = pair_trans[rs][cfg];
+            }
+        }
+    }
+    edge_rel.assign(corner::kNumSym, {});
+    for (int sym = 0; sym < corner::kNumSym; sym++) {
+        for (int j = 0; j < kNumProbes; j++) {
+            const uint16_t slice_base = uint16_t(probe_slice[sym][j] * kPairCfg);
+            for (uint32_t cfg = 0; cfg < kPairCfg; cfg++) {
+                edge_rel[sym][j][cfg] = uint16_t(slice_base + pair_conj[sym][cfg]);
+            }
+        }
+    }
+    sym_change.assign(corner::kNumSym, {});
+    rot_change.assign(corner::kNumSym, {});
+    for (int sym = 0; sym < corner::kNumSym; sym++) {
+        for (int change = 0; change < corner::kMaxSymChanges; change++) {
+            sym_change[sym][change] =
+                corner::sym_change[size_t(change) * corner::kNumSym + sym];
+        }
+        std::array<uint8_t, kNumRot> inv{};
+        for (int r = 0; r < kNumRot; r++) {
+            inv[corner::conj_rot[size_t(sym) * kNumRot + r]] = uint8_t(r);
+        }
+        for (int c = 0; c < kNumRot; c++) {
+            rot_change[sym][c] = kRotStdToNew[inv[kRotNewToStd[c]]];
+        }
+    }
+}
+
+
+// the startup sanity check: the row scan must agree with the corner module
+// everywhere it is sampled, rotations must round trip through the pair
+// transitions along reachable states, and a few full frames must survive
+// the descent (catches a stale joint_heuristic.bin against changed
+// conventions)
+void LightCheck() {
+    std::mt19937_64 rng(20261221);
+    for (int k = 0; k < 20000; k++) {
+        const uint32_t slot = uint32_t(rng() % corner::kNumSlots);
+        const uint8_t sym = uint8_t(rng() % 6);
+        const uint8_t rot = uint8_t(rng() % kNumRot);
+        uint32_t s2 = slot;
+        uint8_t y2 = sym;
+        const bool legal = corner::Rotate(s2, y2, rot);
+        State state{};
+        state.corner_slot = slot;
+        state.corner_sym = sym;
+        Frame frame{};
+        if (Rotate(state, frame, rot) != legal ||
+            (legal && (state.corner_slot != s2 || state.corner_sym != y2))) {
+            LOG_CRITICAL("joint table check failed at slot", slot, "sym", sym, "rot", rot);
+        }
+    }
+    for (int w = 0; w < 3; w++) {
+        // a random legal walk from solved (reachable states only - the
+        // ~1.3% phantom (slot, sym) combinations of the reduction need
+        // neither invert nor have legal successors)
+        std::vector<uint8_t> moves;
+        std::vector<State> walk_states;
+        State state = kSolvedState;
+        walk_states.push_back(state);
+        for (int m = 0; m < 60; m++) {
+            const uint8_t rot = uint8_t(rng() % kNumRot);
+            if (!RotateState(state, rot)) {
+                continue;
+            }
+            moves.push_back(rot);
+            walk_states.push_back(state);
+        }
+        const State end_state = state;
+        // every made move must revert exactly (the corner through the
+        // inverse rotation, the pairs through the inverse transition)
+        for (size_t m = moves.size(); m-- > 0;) {
+            joint::RevertPairs(state, moves[m]);
+            corner::Rotate(state.corner_slot, state.corner_sym, GetRevRotation(moves[m]));
+            if (state != walk_states[m]) {
+                LOG_CRITICAL("joint revert check failed at walk step", m);
+            }
+        }
+        const Frame walked = FrameAfterMoves(moves);
+        const Frame descended = RootFrame(end_state);
+        for (int j = 0; j < kNumProbes; j++) {
+            if (descended.value[j] != walked.value[j]) {
+                LOG_CRITICAL("joint frame check failed: probe", j, "walked",
+                             walked.value[j], "descended", descended.value[j]);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+
+// ==================== the runtime ====================
+
+bool RotateState(State& state, uint8_t rot) {
+    const uint8_t demo_rot = kRotStdToNew[rot];
+    const uint32_t base = row_index[state.corner_slot];
+    for (uint32_t i = 0; i < kNumRot; i++) {
+        const RowEntry ch = RowDecode(base, state.corner_sym, i);
+        if (ch.demo_rot == demo_rot) {
+            State child;
+            StateUpdate(state, ch, child);
+            state = child;
+            return true;
+        }
+        if (ch.conj == kNumRot - 1) {
+            break;  // S' terminates the row
+        }
+    }
+    return false;
+}
+
+
+bool Rotate(State& state, Frame& frame, uint8_t rot) {
+    const uint8_t demo_rot = kRotStdToNew[rot];
+    const uint32_t base = row_index[state.corner_slot];
+    for (uint32_t i = 0; i < kNumRot; i++) {
+        const RowEntry ch = RowDecode(base, state.corner_sym, i);
+        if (ch.demo_rot == demo_rot) {
+            State child_state;
+            Frame child_frame;
+            StateUpdate(state, ch, child_state);
+            FrameUpdate(child_state, frame, ch, child_frame);
+            state = child_state;
+            frame = child_frame;
+            return true;
+        }
+        if (ch.conj == kNumRot - 1) {
+            break;  // S' terminates the row
+        }
+    }
+    return false;
+}
+
+
+Frame FrameAfterMoves(const std::vector<uint8_t>& moves) {
+    State state = kSolvedState;  // the solved corner slot is 0 (hard-checked in corner::Init)
+    Frame frame{};
+    for (uint8_t rot : moves) {
+        if (!Rotate(state, frame, rot)) {
+            LOG_CRITICAL("joint::FrameAfterMoves hit an illegal rotation", rot);
+        }
+    }
+    return frame;
+}
+
+
+namespace {
+
+// the raw residue of probe j at (slot, sym, cfg)
+inline uint8_t ProbeResidue(uint32_t slot, uint8_t sym, uint16_t cfg, int j) {
+    const uint16_t r = edge_rel[sym][j][cfg];
+    const auto& row = heuristic[slot];
+    return uint8_t((row[r >> 4] >> ((r & 15) << 1)) & 3u);
+}
+
+}  // namespace
+
+
+Frame RootFrame(const State& state) {
+    Frame result{};
+    for (int j = 0; j < kNumProbes; j++) {
+        // per probe, follow residue-decreasing children down to the solved
+        // joint state (the raw joint graph is undirected, so this always
+        // succeeds); the step count is the probe's exact distance
+        uint32_t slot = state.corner_slot;
+        uint8_t sym = state.corner_sym;
+        uint16_t cfg = state.pairs[j];
+        uint8_t r = ProbeResidue(slot, sym, cfg, j);
+        int steps = 0;
+        while (!(slot == 0 && sym == 0 && cfg == probe_home[j])) {
+            bool stepped = false;
+            const uint32_t base = row_index[slot];
+            for (uint32_t i = 0; i < kNumRot && !stepped; i++) {
+                const uint32_t entry = corner_change[base + i];
+                const uint8_t conj = uint8_t(((entry >> 27) << 1) + (i & 1));
+                uint32_t next_slot = entry & 0x1FFFFFu;
+                const uint8_t sc = sym_change[sym][(entry >> 22) & 31];
+                const uint8_t next_sym = uint8_t(sc & 7);
+                if (sc > 7) {
+                    next_slot = slot_image_flag[next_slot][sc >> 3];
+                }
+                const uint8_t demo_rot = rot_change[sym][conj];
+                const uint16_t next_cfg = edge_change[demo_rot][j][cfg];
+                const uint8_t bits = ProbeResidue(next_slot, next_sym, next_cfg, j);
+                if (bits == uint8_t((r + 2) % 3)) {
+                    slot = next_slot;
+                    sym = next_sym;
+                    cfg = next_cfg;
+                    r = bits;
+                    steps++;
+                    stepped = true;
+                }
+                if (conj == kNumRot - 1) {
+                    break;
+                }
+            }
+            if (!stepped || steps > 250) {
+                // an illegal (slot, sym, pairs) combination - not reachable
+                result.value[j] = 255;
+                return result;
+            }
+        }
+        result.value[j] = uint8_t(steps);
+    }
+    return result;
+}
+
+
+void Init() {
+    BuildPairModel();
+    InitProbeTables();
+    LoadOrGenerate("[2/3] Joint Heuristic", BuildSlices,
+                   "joint_heuristic.bin", heuristic, size_t(corner::kNumSlots));
+    BuildDerivedTables();
+    LightCheck();
+}
+}

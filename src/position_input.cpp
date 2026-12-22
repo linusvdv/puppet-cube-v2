@@ -9,7 +9,8 @@
 #include <vector>
 
 #include "corner.hpp"
-#include "edge.hpp"
+#include "cube.hpp"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "piece_geometry.hpp"
 #include "position_input.hpp"
@@ -19,6 +20,8 @@
 
 namespace input {
 namespace {
+
+constexpr int kNumEdges = 12;
 
 
 // the lazily built conversion data (pure functions of the rotation definitions)
@@ -303,74 +306,29 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
         primary_dirs[slot] = placement.sticker_cur_dirs[primary_sticker];
     }
 
-    // ---------------- edge position class and symmetry ----------------
-    // the class is the index of the orbit representative (the
-    // lexicographically smallest conjugate) in the sorted table
-    uint32_t rep_lehmer = piece_geometry::PosPermToLehmerPos(edge_perm);
-    std::array<uint8_t, kNumEdges> rep_perm = edge_perm;
-    for (uint8_t sym = 0; sym < edge::kNumSym; sym++) {
-        std::array<uint8_t, kNumEdges> img =
-            piece_geometry::SymmetryPositionRotation(data.edge_data.idx_piece_sym, edge_perm, data.edge_data.sym_trans[sym]);
-        uint32_t img_lehmer = piece_geometry::PosPermToLehmerPos(img);
-        if (img_lehmer < rep_lehmer) {
-            rep_lehmer = img_lehmer;
-            rep_perm = img;
-        }
-    }
-    auto rep_it = std::lower_bound(edge::rep_lehmer_pos.begin(), edge::rep_lehmer_pos.end(), rep_lehmer);
-    if (rep_it == edge::rep_lehmer_pos.end() || *rep_it != rep_lehmer) {
-        result.error = PositionError::kInternal;
-        result.message = "representative position not found in the precomputation";
-        return result;
-    }
-    uint32_t edge_pos = uint32_t(rep_it - edge::rep_lehmer_pos.begin());
-    // the symmetry is the first one mapping the representative to the input
-    uint8_t edge_sym = 0;
-    bool sym_found = false;
-    for (uint8_t sym = 0; sym < edge::kNumSym; sym++) {
-        if (piece_geometry::SymmetryPositionRotation(data.edge_data.idx_piece_sym, rep_perm, data.edge_data.sym_trans[sym]) == edge_perm) {
-            edge_sym = sym;
-            sym_found = true;
-            break;
-        }
-    }
-    if (!sym_found) {
-        result.error = PositionError::kInternal;
-        result.message = "symmetry of the input position not found";
-        return result;
-    }
-
-    // ---------------- edge orientation ----------------
-    // the orientation is stored in the symmetry frame of the state: the
-    // marker directions are transformed with the state's symmetry (slots
-    // relabeled, directions rotated) and are given relative to the frame's
-    // baseline (the transformed orientation of the solved state)
-    uint16_t baseline = 0;
+    // ---------------- edge orientation parity ----------------
+    // the marker bit of the piece at a slot is which of the slot's 2
+    // orientation vectors its primary sticker points along. Every rotation
+    // flips the markers of an even number of edges (checked when the joint
+    // pair model is built), so the sum of all 12 marker bits is invariant
+    // and zero in the solved state
+    std::array<uint8_t, kNumEdges> slot_markers{};
+    int marker_sum = 0;
     for (uint8_t slot = 0; slot < kNumEdges; slot++) {
-        uint8_t frame_slot = data.edge_data.idx_piece_sym[edge_sym][slot];
-        Vec3i frame_dir = MatVecMul(data.edge_data.idx_to_mat_sym[edge_sym], data.edge_data.idx_to_xyz_orient[slot][0]);
-        baseline |= data.edge_data.xyz_to_idx_orient[frame_slot].at(frame_dir) << frame_slot;
-    }
-    uint16_t edge_bits = 0;
-    for (uint8_t slot = 0; slot < kNumEdges; slot++) {
-        uint8_t frame_slot = data.edge_data.idx_piece_sym[edge_sym][slot];
-        Vec3i frame_dir = MatVecMul(data.edge_data.idx_to_mat_sym[edge_sym], primary_dirs[slot]);
-        auto orient_it = data.edge_data.xyz_to_idx_orient[frame_slot].find(frame_dir);
-        if (orient_it == data.edge_data.xyz_to_idx_orient[frame_slot].end()) {
+        auto orient_it = data.edge_data.xyz_to_idx_orient[slot].find(primary_dirs[slot]);
+        if (orient_it == data.edge_data.xyz_to_idx_orient[slot].end()) {
             result.error = PositionError::kInvalidAssignment;
             result.message = "edge sticker does not point along the slot";
             return result;
         }
-        edge_bits |= orient_it->second << frame_slot;
+        slot_markers[slot] = orient_it->second;
+        marker_sum += orient_it->second;
     }
-    edge_bits ^= baseline;
-    // the last orientation bit is implied by the parity
-    if (std::popcount(edge_bits) % 2 == 1) {
+    if (marker_sum % 2 != 0) {
         result.error = PositionError::kEdgeOrientParity;
         result.message = "edge orientation parity is wrong (the last edge is flipped)";
         return result;
     }
-    uint16_t edge_orient = edge_bits & (edge::kNumOrient-1);
 
     // ---------------- solvability ----------------
     // the corner sub state has to be reachable from the solved state
@@ -389,23 +347,23 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
         return result;
     }
 
+    // ---------------- the state ----------------
+    // the edge part of the state is the 6 tracked pair cfgs (probe j tracks
+    // the pieces kProbes[j]: their slots and markers)
     result.ok = true;
-    result.state = State{edge_pos, corner_raw >> 3, uint8_t(corner_raw & 7), edge_orient, edge_sym};
-
-    // the joint heuristic frame of the position: the pair cfgs come from the
-    // piece level placements (the raw marker directions), the exact values
-    // from the residue descent
-    uint16_t pairs[joint::kNumProbes];
-    for (int j = 0; j < joint::kNumProbes; j++) {
-        const auto [a, b] = joint::kProbes[j];
-        const uint8_t slot_a = edge_perm[a];
-        const uint8_t slot_b = edge_perm[b];
-        const uint8_t marker_a = data.edge_data.xyz_to_idx_orient[slot_a].at(primary_dirs[slot_a]);
-        const uint8_t marker_b = data.edge_data.xyz_to_idx_orient[slot_b].at(primary_dirs[slot_b]);
-        pairs[j] = joint::PackPair(slot_a, marker_a, slot_b, marker_b);
+    result.state = State{};
+    result.state.corner_slot = corner_raw >> 3;
+    result.state.corner_sym = uint8_t(corner_raw & 7);
+    for (int j = 0; j < kNumProbes; j++) {
+        const auto [a, b] = kProbes[j];
+        result.state.pairs[j] = PackPair(edge_perm[a], slot_markers[edge_perm[a]],
+                                         edge_perm[b], slot_markers[edge_perm[b]]);
     }
-    result.frame = joint::RootFrame(result.state.corner_slot, result.state.corner_sym, pairs);
-    for (int j = 0; j < joint::kNumProbes; j++) {
+
+    // the joint heuristic frame values of the position: a per-probe residue
+    // descent to the solved joint state
+    result.frame = joint::RootFrame(result.state);
+    for (int j = 0; j < kNumProbes; j++) {
         if (result.frame.value[j] == 255) {
             result.ok = false;
             result.error = PositionError::kInternal;
@@ -414,8 +372,8 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
         }
     }
 
-    LOG_EXTRA("converted input position: edge_pos", edge_pos, "corner_slot", corner_raw >> 3,
-              "corner_sym", corner_raw & 7, "edge_orient", edge_orient, "edge_sym", edge_sym);
+    LOG_EXTRA("converted input position: corner_slot", result.state.corner_slot,
+              "corner_sym", result.state.corner_sym);
     return result;
 }
 

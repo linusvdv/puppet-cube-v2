@@ -771,7 +771,7 @@ struct ModuleBuild {
 void Init() {
     piece_geometry::CornerPositionData data = piece_geometry::BuildCornerPositionData();
     sym_change.assign(size_t(kMaxSymChanges)*kNumSym, 0);
-    LoadMultipleOrGenerate("[5/7] Corner Module",
+    LoadMultipleOrGenerate("[1/3] Corner Module",
         [&](){
             ModuleBuild build;
             build.Run(data);

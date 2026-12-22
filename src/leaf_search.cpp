@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -10,7 +9,6 @@
 #include "corner.hpp"
 #include "cube.hpp"
 #include "duplicate_rotations.hpp"
-#include "edge.hpp"
 #include "joint.hpp"
 #include "rotation.hpp"
 #include "search.hpp"
@@ -35,19 +33,22 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
                  uint64_t& num_positions) {
     const uint8_t tb_depth = Settings::GetTBDepth();
 
-    // per dfs level: the next row entry to try (kRowExhausted = the level is
-    // done), the rotation made at that level and the joint heuristic frame
-    // (restored for free on backtrack - no recomputation needed)
+    // per dfs level: the node (state + frame - the parent is restored for
+    // free from the stack on backtrack, no reverse rotations needed), the
+    // next row entry to try (kRowExhausted = the level is done) and the
+    // rotation made at that level
+    State states[17];
+    joint::Frame frames[17];
     uint8_t next_entry[17] = {};
     uint8_t done[16] = {};
-    joint::Frame frames[17];
+    states[0] = state;
     frames[0] = frame;
     int8_t idx = 0;
 
     // the goal is to search further in the dfs (from the leaf position) and stop if an improvement to the best_depth is not possible any more
     // for each loop cycle it will look at a new position or undo the move it has done during the dfs
     // in contrast to the gpu search the dfs runs to completion (no work splitting and no resumability)
-    // the state is the current position of the search after all rotations from the leaf starting position
+    // states[idx] is the current position of the search after all rotations from the leaf starting position
     int cur_pos_batch = 0;
     while (true) {
         // check with the same cadence as a gpu kernel run if a solution was already found
@@ -66,7 +67,7 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
             next_entry[idx] = kRowExhausted;
         }
 
-        // no rotation left at this level -> undo the rotation done one level below
+        // no rotation left at this level -> backtrack to the parent (on the stack)
         if (next_entry[idx] == kRowExhausted) {
             // the whole dfs is finished
             if (idx == 0) {
@@ -74,18 +75,15 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
             }
             next_entry[idx] = 0;
             idx--;
-            uint8_t back_rotation = GetRevRotation(done[idx]);
-            corner::Rotate(state.corner_slot, state.corner_sym, back_rotation);
-            edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
             continue;
         }
 
         // the next child through the joint module's row (the legal rotations
         // only, S' last): the entry provides the corner successor and the
         // real rotation, the frame the joint heuristic
-        const uint32_t row_base = joint::row_index[state.corner_slot];
+        const uint32_t row_base = joint::row_index[states[idx].corner_slot];
         const uint32_t i = next_entry[idx];
-        const joint::RowEntry entry = joint::RowDecode(row_base, state.corner_sym, i);
+        const joint::RowEntry entry = joint::RowDecode(row_base, states[idx].corner_sym, i);
         next_entry[idx] = entry.conj == kNumRot-1 ? kRowExhausted : uint8_t(i + 1);
         const uint8_t rotation = entry.std_rot;
 
@@ -93,45 +91,28 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
             continue;
         }
 
-        // only edge rotation
-        uint32_t prev_edge_pos = state.edge_pos;
-        uint16_t prev_edge_orient = state.edge_orient;
-        uint8_t prev_edge_sym = state.edge_sym;
-        uint32_t prev_corner_slot = state.corner_slot;
-        uint8_t prev_corner_sym = state.corner_sym;
-        edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rotation);
-        state.corner_slot = entry.slot;
-        state.corner_sym = entry.sym;
-
-        // the joint heuristic of the child (recovered from this node's frame)
-        joint::Frame child_frame;
-        joint::FrameUpdate(frames[idx], child_frame, entry.demo_rot, entry.slot, entry.sym);
-        uint8_t max_heuristic = joint::MaxHeuristic(child_frame);
+        // the child node (a local - a pruned child is simply discarded)
+        joint::StateUpdate(states[idx], entry, states[idx+1]);
+        joint::FrameUpdate(states[idx+1], frames[idx], entry, frames[idx+1]);
+        uint8_t max_heuristic = joint::MaxHeuristic(frames[idx+1]);
         num_positions++;
 
         if (max_heuristic + idx + 1 + starting_depth >= cur_depth) {
             // not possible to solve the next state with the current depth
-            state.edge_pos = prev_edge_pos;
-            state.edge_orient = prev_edge_orient;
-            state.edge_sym = prev_edge_sym;
-            state.corner_slot = prev_corner_slot;
-            state.corner_sym = prev_corner_sym;
             continue;
         }
 
         done[idx] = rotation;
         idx++;
-        frames[idx] = child_frame;
-        next_entry[idx] = 0;
 
         // in tablebase -> found a solution
-        if (max_heuristic <= tb_depth && tablebase::Contains(state)) {
+        if (max_heuristic <= tb_depth && tablebase::Contains(states[idx])) {
             // first solution wins
             bool winner = false;
             {
                 std::lock_guard<std::mutex> lock(shared_leaf_states.mtx);
                 if (!shared_leaf_solution.finished.load(std::memory_order_relaxed)) {
-                    shared_leaf_solution.state = state;
+                    shared_leaf_solution.state = states[idx];
                     shared_leaf_solution.finished.store(true, std::memory_order_release);
                     shared_leaf_states.cv.notify_all();
                     winner = true;
@@ -139,16 +120,10 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
             }
             // walk the path backwards and insert every position into the tt for the reconstruction
             if (winner) {
-                while (true) {
-                    transposition_table::Insert<true>(state, 2*(cur_depth-Settings::GetTBDepth()-1));
-                    idx--;
-                    cur_depth--;
-                    if (idx == -1) {
-                        break;
-                    }
-                    uint8_t back_rotation = GetRevRotation(done[idx]);
-                    corner::Rotate(state.corner_slot, state.corner_sym, back_rotation);
-                    edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, back_rotation);
+                uint8_t walk_depth = cur_depth;
+                for (int8_t k = idx; k >= 0; k--) {
+                    transposition_table::Insert<true>(states[k], 2*(walk_depth-Settings::GetTBDepth()-1));
+                    walk_depth--;
                 }
             }
             break;

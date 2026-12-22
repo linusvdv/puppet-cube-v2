@@ -6,8 +6,8 @@
 
 #include "corner.hpp"
 #include "cube.hpp"
+#include "joint.hpp"
 #include "random_position.hpp"
-#include "edge.hpp"
 #include "rotation.hpp"
 #include "settings.hpp"
 
@@ -30,7 +30,7 @@ void MultithreadRandomPosition(std::vector<State>& random_positions, std::vector
 
             scramble.push_back(rotation);
             corner::Rotate(local_state.corner_slot, local_state.corner_sym, rotation);
-            edge::Rotate(local_state.edge_pos, local_state.edge_sym, local_state.edge_orient, rotation);
+            joint::RotatePairs(local_state, rotation);
         }
 
         while (uint8_t(corner::GetHeuristic(local_state.corner_slot, local_state.corner_sym)) < Settings::GetMinCornerHeuristic()) {
@@ -43,7 +43,7 @@ void MultithreadRandomPosition(std::vector<State>& random_positions, std::vector
 
             scramble.push_back(rotation);
             corner::Rotate(local_state.corner_slot, local_state.corner_sym, rotation);
-            edge::Rotate(local_state.edge_pos, local_state.edge_sym, local_state.edge_orient, rotation);
+            joint::RotatePairs(local_state, rotation);
         }
 
         random_positions[i] = local_state;
