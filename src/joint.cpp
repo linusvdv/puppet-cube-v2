@@ -333,6 +333,13 @@ constexpr uint32_t kSliceWords = kPairCfg / 16;  // 528 2-bit fields
 int RunOrbitBfs(int rep, const std::array<uint8_t, corner::kNumSym>& slice_of_sym) {
     const auto [a, b] = kFacePairs[rep];
     const uint16_t home = PackPair(a, 0, b, 0);
+    // per (slot, sym): the largest distance filled in that row so far.
+    // Written plain at the fill level (same-value races only - levels
+    // never overlap, and the ParallelFor join orders the store before the
+    // next scan). A row with row_max < level holds no distance-level
+    // member, so every residue match in it is stale and the scan skips
+    // the row outright.
+    std::vector<uint16_t> row_max(size_t(corner::kNumSlots)*corner::kNumSym, 0);
     // seed: the solved slot 0, witness 0, at field value (0 % 3) + 1
     uint32_t* seed_row = heuristic[0].data() + slice_of_sym[0]*kSliceWords;
     seed_row[home >> 4] |= 1u << ((home & 15) << 1);
@@ -346,6 +353,9 @@ int RunOrbitBfs(int rep, const std::array<uint8_t, corner::kNumSym>& slice_of_sy
             uint16_t list[kPairCfg];
             for (uint64_t slot = lo; slot < hi; slot++) {
                 for (int sym = 0; sym < corner::kNumSym; sym++) {
+                    if (row_max[slot*corner::kNumSym + sym] < level) {
+                        continue;
+                    }
                     uint32_t* row = heuristic[slot].data() +
                                     slice_of_sym[sym]*kSliceWords;
                     uint32_t cnt = 0;
@@ -383,6 +393,8 @@ int RunOrbitBfs(int rep, const std::array<uint8_t, corner::kNumSym>& slice_of_sy
                                              std::memory_order_relaxed) &
                                  (3u << shift)) == 0) {
                                 local_found++;
+                                row_max[nslot*corner::kNumSym + nsym] =
+                                    uint16_t(level + 1);
                             }
                         }
                     }

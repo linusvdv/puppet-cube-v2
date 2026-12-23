@@ -214,7 +214,8 @@ void Init() {
     InitTablebaseEmpty(0, empty_tablebase);
 
     for (int tb_depth = 1; tb_depth <= Settings::GetTBDepth(); tb_depth++) {
-        LoadOrGenerate("[" + std::to_string(tb_depth) + "/" + std::to_string(Settings::GetTBDepth()) + "] Tablebase",
+        LoadOrGenerate("[3/3] Tablebase " + std::to_string(tb_depth) + "/" +
+                       std::to_string(Settings::GetTBDepth()),
                        [&](){GenerateDepth(
             (tb_depth == 1 ? empty_tablebase : tablebase_depths[tb_depth-2]),
             tablebase_depths[tb_depth-1],

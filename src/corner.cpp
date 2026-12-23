@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "corner.hpp"
@@ -145,9 +149,15 @@ void EnsureConjState() {
 // 7. conj_state: the witness-conjugated rep encodings (the joint module's
 //    orbit derivation reads them for the phantom (slot, sym) combos).
 //
-// The build is sequential on purpose: the slot ids are assigned in BFS
-// discovery order, so any parallelization has to reproduce this order
-// exactly to keep the precomputation bit-identical.
+// Only the member-carrying BFS (5) is sequential on purpose: the slot ids
+// are assigned in BFS discovery order, so parallelization would have to
+// reproduce that order exactly to keep the precomputation bit-identical.
+// Everything else is parallel (a small ParallelFor): the legality bitmap
+// (IsLegalSplit is pure in (pos, orient) - the BFS and the slot table
+// loop read precomputed bits), the slot tables (two passes: the witness
+// change ids are assigned by first occurrence in the sequential (id, rot)
+// scan order, reproduced by taking the minimum occurrence per distinct
+// change), the word and conj_state loops (independent per entry).
 
 namespace {
 
@@ -202,6 +212,30 @@ std::array<uint8_t, kNumCorners> DecodePerm8(uint16_t lehmer) {
         }
     }
     return perm;
+}
+
+
+// order-independent build steps run through this (the output never depends
+// on the chunking)
+template <class F>
+void ParallelFor(uint64_t items, uint64_t chunk, F&& fn) {
+    const uint64_t num_chunks = (items + chunk - 1) / chunk;
+    const int t = int(std::min<uint64_t>(std::thread::hardware_concurrency(),
+                                          num_chunks));
+    std::atomic<uint64_t> next{0};
+    std::vector<std::jthread> pool;
+    for (int i = 0; i < t; i++) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const uint64_t c = next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= num_chunks) {
+                    return;
+                }
+                fn(c * chunk, std::min(items, c * chunk + chunk));
+            }
+        });
+    }
+    pool.clear();
 }
 
 
@@ -290,6 +324,13 @@ struct ModuleBuild {
     }
 
     void Run(const piece_geometry::CornerPositionData& data) {
+        auto profile_t0 = std::chrono::steady_clock::now();
+        auto StageTime = [&](const char* tag) {
+            const auto t1 = std::chrono::steady_clock::now();
+            LOG_EXTRA("Corner stage", tag, "took",
+                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - profile_t0).count(), "ms");
+            profile_t0 = t1;
+        };
         // ---- stage 1: rotations, corner data, the group ----
         xyz_to_idx_pos = data.xyz_to_idx_pos;
         idx_to_xyz_pos = data.idx_to_xyz_pos;
@@ -637,13 +678,31 @@ struct ModuleBuild {
             }
         }
 
+        StageTime("raw tables");
+        // ---- stage 4b: the split legality as a bitmap ----
+        // IsLegalSplit is pure in (pos, orient); the BFS and the slot_move
+        // loop below read the precomputed bits instead of running the
+        // protrusion check ~48M times (chunk boundaries stay word aligned:
+        // 2187 odd * 64 positions is a multiple of 64)
+        std::vector<uint64_t> legal_bits((size_t(kNumPos)*kNumOrient + 63) / 64, 0);
+        ParallelFor(kNumPos, 512, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t pos = lo; pos < hi; pos++) {
+                for (uint16_t o = 0; o < kNumOrient; o++) {
+                    if (IsLegalSplit(uint16_t(pos), o)) {
+                        const uint64_t bit = pos*kNumOrient + o;
+                        legal_bits[bit >> 6] |= 1ull << (bit & 63);
+                    }
+                }
+            }
+        });
+        StageTime("legality bitmap");
         // ---- stage 5: the member-carrying BFS over the raw states ----
         // (R t R^-1 leaves the 6-group, so the successor slot depends on
         // the member - canonical expansion would be incomplete)
         {
             slot_id.assign(size_t(kNumClasses)*kNumOrient, kIllegalMove);
             raw_to_state.assign(size_t(kNumPos)*kNumOrient, kIllegalMove);
-            std::vector<uint8_t> visited(size_t(kNumPos)*kNumOrient, 0);
+            std::vector<uint64_t> visited((size_t(kNumPos)*kNumOrient + 63) / 64, 0);
             valid_pairs.reserve(kExpectedReachable);
             uint32_t num_slots = 0;
             auto MarkSlot = [&](uint16_t pos, uint16_t orient, uint8_t depth) -> uint32_t {
@@ -679,11 +738,11 @@ struct ModuleBuild {
                         const uint16_t np = raw_pos_change[pos][rot];
                         const uint16_t no = raw_orient_change[orient][rot];
                         const uint32_t idx = uint32_t(np)*kNumOrient + no;
-                        if (visited[idx]) {
+                        if ((visited[idx >> 6] >> (idx & 63)) & 1) {
                             continue;
                         }
-                        visited[idx] = 1;
-                        if (!IsLegalSplit(np, no)) {
+                        visited[idx >> 6] |= 1ull << (idx & 63);
+                        if (!((legal_bits[idx >> 6] >> (idx & 63)) & 1)) {
                             continue;
                         }
                         visited_cnt++;
@@ -707,6 +766,7 @@ struct ModuleBuild {
             }
             LOG_EXTRA("Legal Corner Position Count:", uint64_t(visited_cnt));
         }
+        StageTime("member BFS");
 
         // ---- stage 6: the final tables ----
         {
@@ -714,56 +774,110 @@ struct ModuleBuild {
             slot_move.assign(num_slots, {});
             slot_image.assign(num_slots, {});
             sym_change_cnt = 0;
-            std::map<std::pair<uint8_t, std::array<uint8_t, kNumSym>>, uint8_t> change_map;
-            for (uint32_t id = 0; id < num_slots; id++) {
-                const uint16_t c = slot_class_of[id];
-                const uint16_t rep = class_rep[c];
-                const uint16_t o = slot_orient_of[id];
-                for (int rot = 0; rot < kNumRot; rot++) {
-                    const uint16_t np = raw_pos_change[rep][rot];
-                    const uint16_t no = raw_orient_change[o][rot];
-                    if (!IsLegalSplit(np, no)) {
-                        slot_move[id][rot] = kIllegalMove;
-                        continue;
-                    }
-                    const uint16_t c2 = lehmer_to_class[np];
-                    const uint8_t u = lehmer_to_sym[np];
-                    const uint32_t next =
-                        slot_id[uint32_t(c2)*kNumOrient + FrameChange(no, u, pos_to_chi[np])];
-                    if (next == kIllegalMove) {
-                        LOG_CRITICAL("canonical corner successor slot not marked");
-                    }
-                    // the witness change, deduplicated over (u, vector):
-                    // (new witness | h << 3) with h = rel * u^-1 in the
-                    // successor class's stabilizer
-                    std::array<uint8_t, kNumSym> vec{};
-                    for (int s = 0; s < kNumSym; s++) {
-                        const uint8_t ps =
-                            symmetry_change[size_t(c2)*kNumSym*kNumSym + u*kNumSym + s];
-                        vec[s] = uint8_t((ps & 7)
-                                 | (sym_mul[uint8_t(ps >> 3)][sym_inv[u]] << 3));
-                    }
-                    auto [it, inserted] = change_map.try_emplace(std::make_pair(u, vec),
-                                                                 sym_change_cnt);
-                    if (inserted) {
-                        if (sym_change_cnt >= kMaxSymChanges) {
-                            LOG_CRITICAL("too many corner symmetry changes");
-                        }
-                        for (int s = 0; s < kNumSym; s++) {
-                            sym_change[size_t(sym_change_cnt)*kNumSym + s] = vec[s];
-                        }
-                        sym_change_cnt++;
-                    }
-                    slot_move[id][rot] = next | (uint32_t(it->second) << 22);
+            // the witness change, deduplicated over (u, vector):
+            // (new witness | h << 3) with h = rel * u^-1 in the successor
+            // class's stabilizer
+            auto ChangeVec = [&](uint16_t c2, uint8_t u) {
+                std::array<uint8_t, kNumSym> vec{};
+                for (int s = 0; s < kNumSym; s++) {
+                    const uint8_t ps =
+                        symmetry_change[size_t(c2)*kNumSym*kNumSym + u*kNumSym + s];
+                    vec[s] = uint8_t((ps & 7)
+                             | (sym_mul[uint8_t(ps >> 3)][sym_inv[u]] << 3));
                 }
-                for (int h = 0; h < kNumSym; h++) {
-                    const bool in_stab = std::find(class_stab[c].begin(), class_stab[c].end(),
-                                                   uint8_t(h)) != class_stab[c].end();
-                    slot_image[id][h] = in_stab
-                        ? slot_id[uint32_t(c)*kNumOrient + FrameChange(o, uint8_t(h), class_chi[c])]
-                        : kIllegalMove;
+                return vec;
+            };
+            struct ChangeKey {
+                uint8_t u;
+                std::array<uint8_t, kNumSym> vec;
+                bool operator<(const ChangeKey& o) const {
+                    return u != o.u ? u < o.u : vec < o.vec;
+                }
+            };
+            // pass 1 (parallel): the distinct changes with their first
+            // occurrence in the sequential (id, rot) scan order - the id
+            // assignment below must reproduce that discovery order exactly
+            std::map<ChangeKey, uint64_t> first_occ;
+            std::mutex first_occ_mtx;
+            ParallelFor(num_slots, 4096, [&](uint64_t lo, uint64_t hi) {
+                std::map<ChangeKey, uint64_t> local;
+                for (uint64_t id = lo; id < hi; id++) {
+                    const uint16_t rep = class_rep[slot_class_of[id]];
+                    const uint16_t o = slot_orient_of[id];
+                    for (int rot = 0; rot < kNumRot; rot++) {
+                        const uint16_t np = raw_pos_change[rep][rot];
+                        const uint16_t no = raw_orient_change[o][rot];
+                        const uint32_t idx = uint32_t(np)*kNumOrient + no;
+                        if (!((legal_bits[idx >> 6] >> (idx & 63)) & 1)) {
+                            continue;
+                        }
+                        const uint64_t occ = id*kNumRot + uint64_t(rot);
+                        const ChangeKey key{lehmer_to_sym[np],
+                                            ChangeVec(lehmer_to_class[np],
+                                                      lehmer_to_sym[np])};
+                        auto [it, inserted] = local.try_emplace(key, occ);
+                        if (!inserted && it->second > occ) {
+                            it->second = occ;
+                        }
+                    }
+                }
+                std::scoped_lock lock(first_occ_mtx);
+                for (const auto& [key, occ] : local) {
+                    auto [it, inserted] = first_occ.try_emplace(key, occ);
+                    if (!inserted && it->second > occ) {
+                        it->second = occ;
+                    }
+                }
+            });
+            std::vector<std::pair<ChangeKey, uint64_t>> ordered(first_occ.begin(),
+                                                                first_occ.end());
+            std::sort(ordered.begin(), ordered.end(),
+                      [](const auto& a, const auto& b) { return a.second < b.second; });
+            if (ordered.size() > kMaxSymChanges) {
+                LOG_CRITICAL("too many corner symmetry changes");
+            }
+            std::map<ChangeKey, uint8_t> change_id;
+            for (size_t k = 0; k < ordered.size(); k++) {
+                change_id.emplace(ordered[k].first, uint8_t(k));
+                for (int s = 0; s < kNumSym; s++) {
+                    sym_change[size_t(k)*kNumSym + s] = ordered[k].first.vec[s];
                 }
             }
+            sym_change_cnt = uint8_t(ordered.size());
+            // pass 2 (parallel): the tables
+            ParallelFor(num_slots, 4096, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t id = lo; id < hi; id++) {
+                    const uint16_t c = slot_class_of[id];
+                    const uint16_t rep = class_rep[c];
+                    const uint16_t o = slot_orient_of[id];
+                    for (int rot = 0; rot < kNumRot; rot++) {
+                        const uint16_t np = raw_pos_change[rep][rot];
+                        const uint16_t no = raw_orient_change[o][rot];
+                        const uint32_t idx = uint32_t(np)*kNumOrient + no;
+                        if (!((legal_bits[idx >> 6] >> (idx & 63)) & 1)) {
+                            slot_move[id][rot] = kIllegalMove;
+                            continue;
+                        }
+                        const uint16_t c2 = lehmer_to_class[np];
+                        const uint8_t u = lehmer_to_sym[np];
+                        const uint32_t next =
+                            slot_id[uint32_t(c2)*kNumOrient + FrameChange(no, u, pos_to_chi[np])];
+                        if (next == kIllegalMove) {
+                            LOG_CRITICAL("canonical corner successor slot not marked");
+                        }
+                        slot_move[id][rot] =
+                            next | (uint32_t(change_id.at(ChangeKey{u, ChangeVec(c2, u)})) << 22);
+                    }
+                    for (int h = 0; h < kNumSym; h++) {
+                        const bool in_stab = std::find(class_stab[c].begin(), class_stab[c].end(),
+                                                       uint8_t(h)) != class_stab[c].end();
+                        slot_image[id][h] = in_stab
+                            ? slot_id[uint32_t(c)*kNumOrient + FrameChange(o, uint8_t(h), class_chi[c])]
+                            : kIllegalMove;
+                    }
+                }
+            });
+            StageTime("slot tables");
             // the tiny tables in their flat upload layout (conj_rot has to
             // be ready here: the word computation below runs the final
             // Rotate, which reads it)
@@ -775,24 +889,28 @@ struct ModuleBuild {
             }
             // the word: value + move codes, via the exact final Rotate
             word.assign(size_t(num_slots)*kNumSym, ~uint64_t(0));
-            for (uint32_t pair : valid_pairs) {
-                const uint32_t id = pair >> 3;
-                const uint8_t sym = uint8_t(pair & 7);
-                uint64_t w = slot_value[id];
-                for (int rot = 0; rot < kNumRot; rot++) {
-                    uint32_t n_slot = id;
-                    uint8_t n_sym = sym;
-                    uint8_t code = 3;
-                    if (Rotate(n_slot, n_sym, uint8_t(rot))) {
-                        code = slot_value[n_slot] < slot_value[id] ? 0
-                             : slot_value[n_slot] == slot_value[id] ? 1 : 2;
+            ParallelFor(valid_pairs.size(), 4096, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t k = lo; k < hi; k++) {
+                    const uint32_t pair = valid_pairs[k];
+                    const uint32_t id = pair >> 3;
+                    const uint8_t sym = uint8_t(pair & 7);
+                    uint64_t w = slot_value[id];
+                    for (int rot = 0; rot < kNumRot; rot++) {
+                        uint32_t n_slot = id;
+                        uint8_t n_sym = sym;
+                        uint8_t code = 3;
+                        if (Rotate(n_slot, n_sym, uint8_t(rot))) {
+                            code = slot_value[n_slot] < slot_value[id] ? 0
+                                 : slot_value[n_slot] == slot_value[id] ? 1 : 2;
+                        }
+                        w |= uint64_t(code) << (8 + 2*rot);
                     }
-                    w |= uint64_t(code) << (8 + 2*rot);
+                    word[size_t(id)*kNumSym + sym] = w;
                 }
-                word[size_t(id)*kNumSym + sym] = w;
-            }
+            });
         }
 
+        StageTime("word");
         // ---- stage 7: the witness-conjugated rep encodings ----
         // conj_state[slot*6 + sym] = the encoding of the raw state
         // sym^-1 . R_slot . sym - the state the joint BFS's orbit identity
@@ -802,29 +920,33 @@ struct ModuleBuild {
             const uint32_t num_slots = uint32_t(slot_value.size());
             std::vector<std::pair<uint16_t, uint16_t>> rep(size_t(num_slots),
                                                            {0xFFFF, 0xFFFF});
-            for (uint16_t pos = 0; pos < kNumPos; pos++) {
-                for (uint16_t orient = 0; orient < kNumOrient; orient++) {
-                    const uint32_t v = raw_to_state[size_t(pos)*kNumOrient + orient];
-                    if (v != kIllegalMove && (v & 7) == 0) {
-                        rep[v >> 3] = {pos, orient};
+            ParallelFor(kNumPos, 256, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t pos = lo; pos < hi; pos++) {
+                    for (uint16_t orient = 0; orient < kNumOrient; orient++) {
+                        const uint32_t v = raw_to_state[size_t(pos)*kNumOrient + orient];
+                        if (v != kIllegalMove && (v & 7) == 0) {
+                            rep[v >> 3] = {uint16_t(pos), orient};
+                        }
                     }
                 }
-            }
+            });
             conj_state.assign(size_t(num_slots)*kNumSym, kIllegalMove);
-            for (uint32_t id = 0; id < num_slots; id++) {
-                const auto [pos, orient] = rep[id];
-                if (pos == 0xFFFF) {
-                    LOG_CRITICAL("corner conj_state: slot without a witness-0 state", id);
+            ParallelFor(num_slots, 2048, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t id = lo; id < hi; id++) {
+                    const auto [pos, orient] = rep[id];
+                    if (pos == 0xFFFF) {
+                        LOG_CRITICAL("corner conj_state: slot without a witness-0 state", uint32_t(id));
+                    }
+                    for (int sym = 0; sym < kNumSym; sym++) {
+                        const uint8_t inv = sym_inv[sym];
+                        const uint16_t cpos = piece_geometry::PosPermToLehmerPos(
+                            ConjugatePosition(DecodePerm8(pos), inv));
+                        const uint16_t corient = FrameChange(orient, inv, pos_to_chi[pos]);
+                        conj_state[size_t(id)*kNumSym + sym] =
+                            raw_to_state[size_t(cpos)*kNumOrient + corient];
+                    }
                 }
-                for (int sym = 0; sym < kNumSym; sym++) {
-                    const uint8_t inv = sym_inv[sym];
-                    const uint16_t cpos = piece_geometry::PosPermToLehmerPos(
-                        ConjugatePosition(DecodePerm8(pos), inv));
-                    const uint16_t corient = FrameChange(orient, inv, pos_to_chi[pos]);
-                    conj_state[size_t(id)*kNumSym + sym] =
-                        raw_to_state[size_t(cpos)*kNumOrient + corient];
-                }
-            }
+            });
             uint64_t bad = 0;
             for (uint32_t v : raw_to_state) {
                 if (v != kIllegalMove && conj_state[(v >> 3)*kNumSym + (v & 7)] != v) {
@@ -840,6 +962,7 @@ struct ModuleBuild {
                 LOG_CRITICAL("corner conj_state validation", uint64_t(bad), "mismatches");
             }
         }
+        StageTime("conj state");
     }
 };
 
