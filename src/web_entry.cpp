@@ -25,7 +25,7 @@
 
 #include "corner.hpp"
 #include "duplicate_rotations.hpp"
-#include "edge.hpp"
+#include "joint.hpp"
 #include "logger.hpp"
 #include "position_input.hpp"
 #include "rotation.hpp"
@@ -167,10 +167,23 @@ void Initialize (const std::vector<std::string>& arguments) {
     Settings(int(argv.size()), argv.data());
     FixAllocatorThreshold();
 
+    // wasm32's 4 GiB heap cap: the tb_depth 7 generation peaks ~4.7 GB
+    if (Settings::GetTBDepth() > 6) {
+        Settings::SetTBDepth(6);
+        LOG_WARNING("web build: tb_depth clamped to 6 (wasm memory cap)");
+    }
+    // the cap is tight after the generation: a 16 MB TT is measured faster
+    // for short runs anyway (the per-scramble clear dominates) and leaves
+    // ~96 MB of headroom for the search
+    if (Settings::GetTTSize() > 16) {
+        Settings::SetTTSize(16);
+        LOG_WARNING("web build: tt_size clamped to 16 MB (wasm memory cap)");
+    }
+
     // precomputation (generated into memory, no files)
     RotationInit();
-    edge::Init();
     corner::Init();
+    joint::Init();
     tablebase::Init();
     DuplicateRotations::Initialize();
     LOG_INFO("Loaded Precomputation");
@@ -309,8 +322,9 @@ ConvertResult ConvertPositionBinding (const emscripten::val& corners,
     web_result.error = int(result.error);
     web_result.message = result.message;
     if (result.ok) {
-        web_result.state = {result.state.edge_pos, result.state.corner_pos, result.state.corner_orient,
-                            result.state.edge_orient, result.state.edge_sym};
+        web_result.state = {result.state.corner_slot, result.state.corner_sym,
+                            result.state.pairs[0], result.state.pairs[1], result.state.pairs[2],
+                            result.state.pairs[3], result.state.pairs[4], result.state.pairs[5]};
     }
     return web_result;
 }
@@ -342,19 +356,23 @@ std::vector<uint32_t> StateAfterMoves (const emscripten::val& moves_val,
         throw std::runtime_error("puppetweb is not initialized - call initialize first");
     }
     State state = kSolvedState;
-    if (start_val["length"].as<size_t>() == 5) {
-        std::array<uint32_t, 5> fields{};
-        for (size_t i = 0; i < 5; i++) {
+    if (start_val["length"].as<size_t>() == 8) {
+        std::array<uint32_t, 8> fields{};
+        for (size_t i = 0; i < 8; i++) {
             fields[i] = start_val[i].as<uint32_t>();
         }
-        state = State{fields[0], uint16_t(fields[1]), uint16_t(fields[2]),
-                      uint16_t(fields[3]), uint8_t(fields[4])};
+        state.corner_slot = fields[0];
+        state.corner_sym = uint8_t(fields[1]);
+        for (int j = 0; j < kNumProbes; j++) {
+            state.pairs[j] = uint16_t(fields[2 + j]);
+        }
     }
     for (uint8_t rot : ToMoveVector(moves_val)) {
-        corner::Rotate(state.corner_pos, state.corner_orient, rot);
-        edge::Rotate(state.edge_pos, state.edge_sym, state.edge_orient, rot);
+        joint::RotateState(state, rot);
     }
-    return {state.edge_pos, state.corner_pos, state.corner_orient, state.edge_orient, state.edge_sym};
+    return {state.corner_slot, state.corner_sym,
+            state.pairs[0], state.pairs[1], state.pairs[2],
+            state.pairs[3], state.pairs[4], state.pairs[5]};
 }
 
 

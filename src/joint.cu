@@ -9,7 +9,7 @@ namespace joint{
 extern std::vector<uint32_t> corner_change;
 extern std::vector<uint32_t> row_index;
 extern std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
-extern std::vector<std::array<uint32_t, kRowWords>> heuristic;
+extern HeuristicTable heuristic;
 extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;
 extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumHeurProbes>> edge_rel;
 extern std::vector<std::array<uint8_t, 32>> sym_change;
@@ -30,11 +30,30 @@ void UploadPrecomputationToDevice() {
         // upload it to the correct device
         cudaSetDevice(i);
 
-        // joint heuristic precomputation
+        // joint heuristic precomputation (the rows live in two host
+        // segments - wasm32 allocation cap - the device keeps them flat)
         UploadToDeviceSymbol(corner_change, d_corner_change);
         UploadToDeviceSymbol(row_index, d_row_index);
         UploadToDeviceSymbol(slot_image_flag, d_slot_image_flag);
-        UploadToDeviceSymbol(heuristic, d_heuristic);
+        {
+            uint32_t* flat = nullptr;
+            cudaError_t err = cudaMalloc((void**)&flat,
+                                         size_t(corner::kNumSlots)*kRowWords*sizeof(uint32_t));
+            if (err != cudaSuccess) {
+                LOG_CRITICAL(cudaGetErrorString(err));
+            }
+            size_t offset = 0;
+            for (const auto& seg : heuristic.segs) {
+                err = cudaMemcpy(flat + offset, seg.data(),
+                                 seg.size()*sizeof(HeuristicTable::Row),
+                                 cudaMemcpyHostToDevice);
+                if (err != cudaSuccess) {
+                    LOG_CRITICAL(cudaGetErrorString(err));
+                }
+                offset += size_t(seg.size())*kRowWords;
+            }
+            MemcpyToSymbol(flat, d_heuristic);
+        }
         UploadToDeviceSymbol(edge_change, d_edge_change);
         UploadToDeviceSymbol(edge_rel, d_edge_rel);
         UploadToDeviceSymbol(sym_change, d_sym_change);

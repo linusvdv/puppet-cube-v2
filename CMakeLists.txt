@@ -315,6 +315,8 @@ if(BUILD_WEB)
                                         # arrays (emscripten default is 64 KB)
         "-sALLOW_MEMORY_GROWTH=1"
         "-sMAXIMUM_MEMORY=4GB"          # the wasm32 cap
+        "-sMEMORY_GROWTH_GEOMETRIC_CAP=0"  # exact growth: the +96 MB per
+                                         # grow overreserve busts the cap
         "-sINITIAL_MEMORY=64MB"
         "-sMODULARIZE=1"
         "-sEXPORT_NAME=createPuppetModule"

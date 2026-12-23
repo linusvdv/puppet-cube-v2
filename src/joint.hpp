@@ -14,6 +14,28 @@ constexpr int kNumSlices = 12;        // the face-pair joint tables
 constexpr uint32_t kRowWords = 396;   // kNumSlices * kPairCfg 2-bit values / 16
 constexpr uint32_t kRowArea = uint32_t(corner::kNumSlots) * 16 + 2;  // the row area
 
+
+// the packed joint heuristic table. wasm32's allocator refuses single
+// allocations above ~2 GiB, so the rows live in two segments; operator[]
+// keeps the call sites vector-like, the file format and the device layout
+// stay the flat row sequence.
+class HeuristicTable {
+public:
+    using Row = std::array<uint32_t, kRowWords>;
+    static constexpr uint32_t kSegSlots = (corner::kNumSlots + 1) / 2;
+    void assign(uint32_t count, const Row& value = {}) {
+        segs[0].assign(std::min(count, kSegSlots), value);
+        segs[1].assign(count > kSegSlots ? count - kSegSlots : 0, value);
+    }
+    Row& operator[](uint32_t slot) {
+        return slot < kSegSlots ? segs[0][slot] : segs[1][slot - kSegSlots];
+    }
+    const Row& operator[](uint32_t slot) const {
+        return slot < kSegSlots ? segs[0][slot] : segs[1][slot - kSegSlots];
+    }
+    std::array<std::vector<Row>, 2> segs;
+};
+
 // the demo rotation order (legality is closed under the 9 opposite-face
 // pairs, so a 4-bit pair field + the row parity encode the rotation):
 // pairs (R,L),(R',L'),(U,D),(U',D'),(F,B),(F',B'),(M,M'),(E,E'),(S,S').
@@ -109,7 +131,7 @@ inline uint8_t MaxHeuristic(const Frame& frame) {
 extern std::vector<uint32_t> corner_change;
 extern std::vector<uint32_t> row_index;
 extern std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
-extern std::vector<std::array<uint32_t, kRowWords>> heuristic;
+extern HeuristicTable heuristic;
 extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;  // [demo rot][probe]
 extern std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumHeurProbes>> edge_rel;  // [sym][probe]
 extern std::vector<std::array<uint8_t, 32>> sym_change;          // [sym][change]

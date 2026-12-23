@@ -131,7 +131,8 @@ async function main() {
                                                   hardest.placements.edges);
             if (!conv.ok) return {ok: false, message: conv.message};
             const state = await app.solver.stateAfterMoves(hardest.solution, conv.state);
-            return {ok: true, solved: state.every(v => v === 0), state};
+            const SOLVED = [0, 0, 14, 46, 152, 184, 276, 414];  // (slot, sym, probe home cfgs)
+            return {ok: true, solved: state.join(',') === SOLVED.join(','), state};
         });
         if (!wasmCheck.ok || !wasmCheck.solved) {
             throw new Error('wasm showcase verification failed: ' + JSON.stringify(wasmCheck));

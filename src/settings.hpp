@@ -95,4 +95,10 @@ public:
     static uint8_t GetTBDepth() {
         return tb_depth;
     }
+    static void SetTBDepth(int depth) {
+        tb_depth = depth;
+    }
+    static void SetTTSize(int size) {
+        tt_size = size;
+    }
 };

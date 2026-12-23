@@ -977,6 +977,11 @@ def run_qt_gui(args, moves, puppetpy):
     # as well (qt can use egl there, which can fall back to a gles context
     # that does not know desktop gl enums like GL_DRAW_FRAMEBUFFER)
     os.environ.setdefault("QT_XCB_GL_INTEGRATION", "xcb_glx")
+    # wayland's egl integration is not the tested path either (and on some
+    # setups every context creation fails with EGL_BAD_MATCH) - run through
+    # xwayland, where the glx integration above applies
+    if os.environ.get("WAYLAND_DISPLAY") and "QT_QPA_PLATFORM" not in os.environ:
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
 
     # gl 3.3 core with a depth buffer, msaa for the widget framebuffer -
     # pyrender renders straight into it and applies the output gamma in the

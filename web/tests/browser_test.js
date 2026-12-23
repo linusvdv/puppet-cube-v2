@@ -74,13 +74,12 @@ async function main() {
             await page.click('#solve');
             await page.waitForFunction(() => {
                 const log = document.getElementById('log').textContent;
-                const matches = log.match(/depth (\d+)/g);
-                return matches && matches.length >= 2;
+                return /\[run 1000000\] depth \d+/.test(log);
             }, null, {timeout: 600000});
             const solveLog = await page.textContent('#log');
-            const depths = solveLog.match(/depth (\d+)/g);
-            console.log('custom position solved:', depths[depths.length - 1]);
-            if (!depths[depths.length - 1].includes('18')) {
+            const custom = solveLog.match(/\[run 1000000\] depth (\d+)/);
+            console.log('custom position solved:', custom[0]);
+            if (!custom || custom[1] !== '18') {
                 throw new Error('custom depth mismatch - expected 18');
             }
         } else {

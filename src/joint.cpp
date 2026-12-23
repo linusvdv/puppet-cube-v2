@@ -29,7 +29,7 @@ namespace joint {
 std::vector<uint32_t> corner_change;
 std::vector<uint32_t> row_index;
 std::vector<std::array<uint32_t, corner::kNumSym>> slot_image_flag;
-std::vector<std::array<uint32_t, kRowWords>> heuristic;
+HeuristicTable heuristic;
 std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumProbes>> edge_change;  // [demo rot][probe]
 std::vector<std::array<std::array<uint16_t, kPairCfg>, kNumHeurProbes>> edge_rel;  // [sym][probe]
 std::vector<std::array<uint8_t, 32>> sym_change;          // [sym][change]
@@ -851,8 +851,48 @@ Frame RootFrame(const State& state) {
 void Init() {
     BuildPairModel();
     InitProbeTables();
-    LoadOrGenerate("[2/3] Joint Heuristic", BuildSlices,
-                   "joint_heuristic.bin", heuristic, size_t(corner::kNumSlots));
+    // the segmented heuristic table needs its own load/save path (the file
+    // stays the flat row sequence)
+    if (progress_hook) {
+        progress_hook("[2/3] Joint Heuristic");
+    }
+    const std::string path = GetFilePath("joint_heuristic.bin");
+    std::FILE* read_file = no_file_io ? nullptr : std::fopen(path.c_str(), "rb");
+    if (read_file) {
+        heuristic.assign(corner::kNumSlots);
+        bool ok = true;
+        for (auto& seg : heuristic.segs) {
+            ok = ok && std::fread(seg.data(), sizeof(HeuristicTable::Row),
+                                  seg.size(), read_file) == seg.size();
+        }
+        if (!ok) {
+            LOG_CRITICAL("[2/3] Joint Heuristic was not able to read file", path);
+        }
+        LOG_ALL("[2/3] Joint Heuristic read from file");
+        LOG_MEMORY();
+        std::fclose(read_file);
+    }
+    else {
+        LOG_ALL("[2/3] Joint Heuristic precompute ...");
+        BuildSlices();
+        LOG_MEMORY();
+        if (!no_file_io) {
+            if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
+                bool ok = true;
+                for (const auto& seg : heuristic.segs) {
+                    ok = ok && std::fwrite(seg.data(), sizeof(HeuristicTable::Row),
+                                           seg.size(), write_file) == seg.size();
+                }
+                if (!ok) {
+                    LOG_ERROR("[2/3] Joint Heuristic failed to write full file");
+                }
+                std::fclose(write_file);
+            }
+            else {
+                LOG_ERROR("[2/3] Joint Heuristic not able to save precomputation to file");
+            }
+        }
+    }
     BuildDerivedTables();
     LightCheck();
 }

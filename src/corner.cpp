@@ -10,6 +10,7 @@
 #include <queue>
 #include <set>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "corner.hpp"
@@ -55,7 +56,10 @@ uint8_t sym_change_cnt = 0;
 // [pos*kNumOrient + orient] -> (slot << 3) | sym, kIllegalMove if the raw
 // state is not reachable (bandaged). Filled by the module build and written
 // to its own precomputation file; only the user input conversion reads it,
-// so it is loaded lazily (the search never touches it).
+// so it is loaded lazily (the search never touches it). The flat form
+// exists only during the build and the file io - in memory it is kept as
+// the compact sorted (idx, value) pair below (the wasm heap is too tight
+// for the 352 MB flat table to stay resident).
 std::vector<uint32_t> raw_to_state;
 
 // [slot*6 + sym] -> (slot' << 3) | sym': the encoding of the raw state
@@ -87,25 +91,6 @@ bool Rotate(uint32_t& slot, uint8_t& sym, uint8_t rot) {
     return true;
 }
 
-
-uint32_t RawToState(uint16_t pos, uint16_t orient) {
-    if (raw_to_state.empty()) {
-        if (no_file_io) {
-            LOG_CRITICAL("Corner Raw State table was not generated");
-        }
-        const std::string path = GetFilePath("corner_raw_to_state.bin");
-        std::FILE* read_file = std::fopen(path.c_str(), "rb");
-        if (!read_file) {
-            LOG_CRITICAL("cannot open", path, "- delete the precomputation files to regenerate them");
-        }
-        raw_to_state.resize(size_t(kNumPos)*kNumOrient);
-        if (std::fread(raw_to_state.data(), sizeof(uint32_t), raw_to_state.size(), read_file) != raw_to_state.size()) {
-            LOG_CRITICAL("was not able to read file", path);
-        }
-        std::fclose(read_file);
-    }
-    return raw_to_state[size_t(pos)*kNumOrient + orient];
-}
 
 // lazy load for partial regenerations (corner tables from files, joint
 // heuristic regenerated - the joint module's generation reads conj_state)
@@ -328,7 +313,8 @@ struct ModuleBuild {
         auto StageTime = [&](const char* tag) {
             const auto t1 = std::chrono::steady_clock::now();
             LOG_EXTRA("Corner stage", tag, "took",
-                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - profile_t0).count(), "ms");
+                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - profile_t0).count(), "ms, heap",
+                      uint64_t(reinterpret_cast<uintptr_t>(sbrk(0))));
             profile_t0 = t1;
         };
         // ---- stage 1: rotations, corner data, the group ----
@@ -969,6 +955,60 @@ struct ModuleBuild {
 }  // namespace
 
 
+namespace {
+// the compact in-memory form of raw_to_state: the sorted reachable
+// (pos*2187 + orient) indices and their (slot << 3) | sym values (91 MB
+// instead of 352 MB - the wasm heap is too tight for the flat table)
+std::vector<uint32_t> compact_idx;
+std::vector<uint32_t> compact_val;
+
+void CompactRawToState() {
+    compact_idx.clear();
+    compact_val.clear();
+    compact_idx.reserve(kExpectedReachable);
+    compact_val.reserve(kExpectedReachable);
+    const size_t size = size_t(kNumPos)*kNumOrient;
+    for (size_t i = 0; i < size; i++) {
+        const uint32_t v = raw_to_state[i];
+        if (v != kIllegalMove) {
+            compact_idx.push_back(uint32_t(i));
+            compact_val.push_back(v);
+        }
+    }
+    raw_to_state.clear();
+    raw_to_state.shrink_to_fit();
+}
+}  // namespace
+
+
+uint32_t RawToState(uint16_t pos, uint16_t orient) {
+    if (compact_idx.empty()) {
+        if (raw_to_state.empty()) {
+            if (no_file_io) {
+                LOG_CRITICAL("Corner Raw State table was not generated");
+            }
+            const std::string path = GetFilePath("corner_raw_to_state.bin");
+            std::FILE* read_file = std::fopen(path.c_str(), "rb");
+            if (!read_file) {
+                LOG_CRITICAL("cannot open", path, "- delete the precomputation files to regenerate them");
+            }
+            raw_to_state.resize(size_t(kNumPos)*kNumOrient);
+            if (std::fread(raw_to_state.data(), sizeof(uint32_t), raw_to_state.size(), read_file) != raw_to_state.size()) {
+                LOG_CRITICAL("was not able to read file", path);
+            }
+            std::fclose(read_file);
+        }
+        CompactRawToState();
+    }
+    const uint32_t idx = uint32_t(pos)*kNumOrient + orient;
+    const auto it = std::lower_bound(compact_idx.begin(), compact_idx.end(), idx);
+    if (it == compact_idx.end() || *it != idx) {
+        return kIllegalMove;
+    }
+    return compact_val[size_t(it - compact_idx.begin())];
+}
+
+
 void Init() {
     piece_geometry::CornerPositionData data = piece_geometry::BuildCornerPositionData();
     sym_change.assign(size_t(kMaxSymChanges)*kNumSym, 0);
@@ -991,6 +1031,10 @@ void Init() {
                 }
                 raw_to_state.clear();
                 raw_to_state.shrink_to_fit();
+            }
+            else {
+                // keep only the compact form in memory
+                CompactRawToState();
             }
             // the witness-conjugated rep table has its own file too; it is
             // kept in memory - the joint module's generation reads it and
