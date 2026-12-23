@@ -40,13 +40,6 @@ private:
     // tablebase
     static int tb_depth;
 
-    // performance testing for optimisation purposes
-    static bool test_bcht;
-
-    static bool test_dfs;
-    static int dfs_depth;
-    static size_t num_dfs_positions;
-
     static void SetDefault(std::vector<std::string>& arguments);
 
 

@@ -31,8 +31,6 @@ constexpr int kNumHeuristicLayers = 60;
 // see search.hpp - nullptr unless the web binding installs it
 SearchIterationHook search_iteration_hook = nullptr;
 
-std::map<State, uint8_t> upload_to_leaf_map;
-
 
 void SolutionTB(std::vector<Rotations>& tb_rotations, int tb_layer, State state) {
     for (int layer = tb_layer - 1; layer >= 0; layer--) {
@@ -382,7 +380,6 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
     // Transposition Table
     search_thread_pool.Run([](size_t thread_id){transposition_table::Clear(thread_id, Settings::GetNumThreads());});
     transposition_table::Insert(start_state, 0);
-    upload_to_leaf_map.clear();
 
     // Search
     uint8_t solution_depth = 0;

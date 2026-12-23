@@ -34,8 +34,7 @@ include_directories(${parallel-hashmap_SOURCE_DIR})
 # ===========================================
 # - ON (requires the emscripten toolchain: emcmake cmake -B build_web -DBUILD_WEB=ON)
 # - OFF
-# forces USE_CUDA=OFF, BUILD_PYTHON=OFF and REDUCE_MEMORY=ON (the 4 GB wasm
-# memory cap needs the reduced heuristic)
+# forces USE_CUDA=OFF and BUILD_PYTHON=OFF
 
 option(BUILD_WEB "Build the WebAssembly module for the browser" OFF)
 
@@ -45,7 +44,7 @@ if(BUILD_WEB)
     endif()
     set(WEB_DEFAULT_CUDA OFF)    # no cuda in the browser
     set(WEB_DEFAULT_PYTHON OFF)  # pybind11 does not work under emscripten
-    message(STATUS "WEB build: USE_CUDA=OFF, BUILD_PYTHON=OFF, REDUCE_MEMORY=ON")
+    message(STATUS "WEB build: USE_CUDA=OFF, BUILD_PYTHON=OFF")
 else()
     set(WEB_DEFAULT_CUDA ON)
     set(WEB_DEFAULT_PYTHON ON)
@@ -96,27 +95,6 @@ if(USE_CUDA)
 endif()
 
 
-# =====================================================
-# Important option to reduce the memory usage!
-# Uses the maximum of a position only and an
-# orientation only edge heuristic instead of the full
-# edge heuristic (slower, but ~5.3 GB less RAM and
-# VRAM)
-# =====================================================
-# - ON
-# - OFF
-
-option(REDUCE_MEMORY "Smaller default transposition table" OFF)
-
-if(BUILD_WEB)
-    set(REDUCE_MEMORY ON)
-endif()
-
-if(REDUCE_MEMORY)
-    add_compile_definitions(REDUCE_MEMORY)
-endif()
-
-
 include_directories(include/)
 
 # sources shared by all build targets (the entry points stay per target)
@@ -128,7 +106,6 @@ set(PUPPET_CORE_SOURCES
     src/thread_pool.cpp
     src/search.cpp
     src/leaf_search.cpp
-    src/special_cubes.cpp
     src/info.cpp
     src/duplicate_rotations.cpp
     src/transposition_table.cpp

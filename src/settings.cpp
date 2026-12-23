@@ -35,11 +35,7 @@ int Settings::num_threads;                      // automatic detection
 int Settings::num_gputhreads;                   // automatic detection
 int Settings::num_positions_per_batch = 1000;   // NOLINT
 int Settings::num_parallel_batches;             // automatic detection
-#ifndef REDUCE_MEMORY
-int Settings::tt_size = 1000;   // 1 GB         // NOLINT
-#else
-int Settings::tt_size = 64;     // 64 MB        // NOLINT
-#endif
+int Settings::tt_size = 64;     // 64 MB         // NOLINT
 
 // tablebase
 int Settings::tb_depth = 7;                     // NOLINT
@@ -94,9 +90,9 @@ list of options
     -m --min_corner_heuristic  all starting positions have at least this corner heuristic [0]           (0, 27)
 
     -t --threads               number of threads used in the program                      [MAX_THREADS]  (1, MAX_THREADS)
-    --tt_size                  size of the transposition table in MB                      [1000]         (128, 1000000)
+    --tt_size                  size of each transposition table in MB                     [64]           (1, 1000000)
 
-    --tb_depth                 depth of the tablebase (9 uses 40 GB RAM)                  [6]            (0, 9)
+    --tb_depth                 depth of the tablebase (9 uses 40 GB RAM)                  [7]            (0, 9)
 )";
 
 

@@ -243,6 +243,23 @@ void BuildPairModel() {
 std::array<std::array<uint8_t, kNumHeurProbes>, corner::kNumSym> probe_slice{};
 
 
+// the slice that answers the face pair (a, b) relabeled by sym s (the 12
+// face pairs are closed under the relabeling)
+int FaceSlice(int s, uint8_t a, uint8_t b) {
+    int ga = edge_slot_g[s][a];
+    int gb = edge_slot_g[s][b];
+    if (ga > gb) {
+        std::swap(ga, gb);
+    }
+    for (int t = 0; t < kNumSlices; t++) {
+        if (int(kFacePairs[t].first) == ga && int(kFacePairs[t].second) == gb) {
+            return t;
+        }
+    }
+    LOG_CRITICAL("joint probe closure violated");
+    return 0;
+}
+
 void InitProbeTables() {
     {
         std::array<bool, kNumEdges> covered{};
@@ -264,23 +281,7 @@ void InitProbeTables() {
             LOG_CRITICAL("joint probe home cfg does not match the solved state");
         }
         for (int s = 0; s < corner::kNumSym; s++) {
-            int ga = edge_slot_g[s][a];
-            int gb = edge_slot_g[s][b];
-            if (ga > gb) {
-                std::swap(ga, gb);
-            }
-            int slice = -1;
-            for (int t = 0; t < kNumSlices; t++) {
-                if (int(kFacePairs[t].first) == ga &&
-                    int(kFacePairs[t].second) == gb) {
-                    slice = t;
-                    break;
-                }
-            }
-            if (slice < 0) {
-                LOG_CRITICAL("joint probe closure violated");
-            }
-            probe_slice[s][j] = uint8_t(slice);
+            probe_slice[s][j] = uint8_t(FaceSlice(s, a, b));
         }
     }
     for (int t = 0; t < kNumCrossProbes; t++) {
@@ -292,23 +293,7 @@ void InitProbeTables() {
             LOG_CRITICAL("joint cross probe home cfg does not match the solved state");
         }
         for (int s = 0; s < corner::kNumSym; s++) {
-            int ga = edge_slot_g[s][cp.edge_a];
-            int gb = edge_slot_g[s][cp.edge_b];
-            if (ga > gb) {
-                std::swap(ga, gb);
-            }
-            int slice = -1;
-            for (int f = 0; f < kNumSlices; f++) {
-                if (int(kFacePairs[f].first) == ga &&
-                    int(kFacePairs[f].second) == gb) {
-                    slice = f;
-                    break;
-                }
-            }
-            if (slice < 0) {
-                LOG_CRITICAL("joint cross probe closure violated");
-            }
-            probe_slice[s][kNumProbes + t] = uint8_t(slice);
+            probe_slice[s][kNumProbes + t] = uint8_t(FaceSlice(s, cp.edge_a, cp.edge_b));
         }
     }
 }
