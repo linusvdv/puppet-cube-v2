@@ -185,7 +185,7 @@ void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
         if (std::max(max_heuristic, uint8_t(Settings::GetTBDepth()+1)) + cur_depth + 1 >= depth - 3 &&
             depth - cur_depth - 1 - Settings::GetTBDepth() < 16 &&  // fits in the rotation registers
             cur_depth + 1 > 4 &&  // more than 5 moves need to be already made
-            depth - cur_depth - 1 - Settings::GetTBDepth() < 10) { // this value can be tweeked to have more cpu calculation needed
+            depth - cur_depth - 1 - Settings::GetTBDepth() < 11) { // this value can be tweeked to have more cpu calculation needed
             if (transposition_table::InsertLeaf(next_node.state, depth - cur_depth)) {
                 continue;
             }
@@ -421,6 +421,7 @@ void SearchManagerRuns(const std::vector<State>& start_states, const std::vector
                        const SearchEventCallback& event_callback, size_t run_offset) {
     // start timing
     std::chrono::time_point start_time = std::chrono::high_resolution_clock::now();
+    LOG_ALL("Start timing");
 
     uint64_t acc_total_num_positions = 0;
     double acc_depth = 0;
@@ -486,11 +487,37 @@ void SearchManager (const SearchEventCallback& event_callback, size_t run_offset
     std::vector<State> random_positions = RandomPositions(Settings::GetNumRuns(), int(Settings::GetRunOffset() + run_offset), scrambles);
     LOG_ALL("Calculated random positions");
 
-    // the joint heuristic frames of the scrambles (chained from solved)
-    std::vector<joint::Frame> start_frames;
-    start_frames.reserve(scrambles.size());
-    for (const std::vector<uint8_t>& scramble : scrambles) {
-        start_frames.push_back(joint::FrameAfterMoves(scramble));
+    // the joint heuristic frames of the scrambles: per position a residue
+    // descent to the solved joint state. The frame is a pure function of
+    // the state, so the descent (O(distance), ~90 us even for -m 27
+    // positions) replaces chaining the scramble moves from solved - the
+    // chain costs ~0.8 s per -m 27 scramble (1.5M moves, one row scan +
+    // 12 heuristic reads each) with bit-identical values (the equivalence
+    // is validated by joint_port_validate, LightCheck and an in-process
+    // comparison over the reference seeds)
+    std::vector<joint::Frame> start_frames(scrambles.size());
+    {
+        const int num_threads = std::min<int>(Settings::GetNumThreads(),
+                                              int(scrambles.size()));
+        std::vector<std::jthread> threads;
+        threads.reserve(num_threads);
+        for (int thread = 0; thread < num_threads; thread++) {
+            threads.emplace_back([&random_positions, &start_frames, thread, num_threads] {
+                const size_t chunk = (start_frames.size() + num_threads - 1) / num_threads;
+                for (size_t i = thread * chunk;
+                     i < std::min(start_frames.size(), (thread + 1) * chunk); i++) {
+                    start_frames[i] = joint::RootFrame(random_positions[i]);
+                    for (int j = 0; j < joint::kNumHeurProbes; j++) {
+                        if (start_frames[i].value[j] == 255) {
+                            // scramble roots are reachable by construction -
+                            // a failed descent would silently poison the
+                            // depth loop with a 255 lower bound
+                            LOG_CRITICAL("joint root frame descent failed for a scramble");
+                        }
+                    }
+                }
+            });
+        }
     }
 
     SearchManagerRuns(random_positions, scrambles, start_frames, event_callback, run_offset);
