@@ -343,7 +343,7 @@ void BaseSearchManager (
 // takes the tablebase short circuit), notifies the gui about the solution
 // and verifies the solution by replaying it
 void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solution, SharedLeafStates& shared_leaf_states,
-              ThreadPool& search_thread_pool, const State& start_state, const joint::Frame& start_frame,
+              ThreadPool& search_thread_pool, const State& start_state,
               size_t idx, size_t num_runs,
               const std::vector<uint8_t>& scramble, double& acc_depth, uint64_t& acc_total_num_positions,
               const SearchEventCallback& event_callback) {
@@ -367,6 +367,16 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
             event_callback(event);
         }
         return;
+    }
+
+    // the joint heuristic frame of the start position (a residue descent;
+    // 255 would poison the depth loop, and cannot happen - scramble roots
+    // are reachable and user positions are validated in position_input)
+    const joint::Frame start_frame = joint::RootFrame(start_state);
+    for (int j = 0; j < joint::kNumHeurProbes; j++) {
+        if (start_frame.value[j] == 255) {
+            LOG_CRITICAL("joint root frame descent failed for the start position");
+        }
     }
 
     // Transposition Table
@@ -417,7 +427,6 @@ void SolveRun(SharedSearch& shared_search, SharedLeafSolution& shared_leaf_solut
 
 // search loop shared by the scramble search and the user input position search
 void SearchManagerRuns(const std::vector<State>& start_states, const std::vector<std::vector<uint8_t>>& scrambles,
-                       const std::vector<joint::Frame>& start_frames,
                        const SearchEventCallback& event_callback, size_t run_offset) {
     // start timing
     std::chrono::time_point start_time = std::chrono::high_resolution_clock::now();
@@ -458,7 +467,7 @@ void SearchManagerRuns(const std::vector<State>& start_states, const std::vector
         // the event run index and the log numbering are global (offset by
         // the runs of previously started searches)
         SolveRun(shared_search, shared_leaf_solution, shared_leaf_states, search_thread_pool,
-                 start_states[idx], start_frames[idx], idx + run_offset, start_states.size() + run_offset, scrambles[idx],
+                 start_states[idx], idx + run_offset, start_states.size() + run_offset, scrambles[idx],
                  acc_depth, acc_total_num_positions, event_callback);
     }
     shared_search.finished.store(true);
@@ -487,44 +496,11 @@ void SearchManager (const SearchEventCallback& event_callback, size_t run_offset
     std::vector<State> random_positions = RandomPositions(Settings::GetNumRuns(), int(Settings::GetRunOffset() + run_offset), scrambles);
     LOG_ALL("Calculated random positions");
 
-    // the joint heuristic frames of the scrambles: per position a residue
-    // descent to the solved joint state. The frame is a pure function of
-    // the state, so the descent (O(distance), ~90 us even for -m 27
-    // positions) replaces chaining the scramble moves from solved - the
-    // chain costs ~0.8 s per -m 27 scramble (1.5M moves, one row scan +
-    // 12 heuristic reads each) with bit-identical values (the equivalence
-    // is validated by joint_port_validate, LightCheck and an in-process
-    // comparison over the reference seeds)
-    std::vector<joint::Frame> start_frames(scrambles.size());
-    {
-        const int num_threads = std::min<int>(Settings::GetNumThreads(),
-                                              int(scrambles.size()));
-        std::vector<std::jthread> threads;
-        threads.reserve(num_threads);
-        for (int thread = 0; thread < num_threads; thread++) {
-            threads.emplace_back([&random_positions, &start_frames, thread, num_threads] {
-                const size_t chunk = (start_frames.size() + num_threads - 1) / num_threads;
-                for (size_t i = thread * chunk;
-                     i < std::min(start_frames.size(), (thread + 1) * chunk); i++) {
-                    start_frames[i] = joint::RootFrame(random_positions[i]);
-                    for (int j = 0; j < joint::kNumHeurProbes; j++) {
-                        if (start_frames[i].value[j] == 255) {
-                            // scramble roots are reachable by construction -
-                            // a failed descent would silently poison the
-                            // depth loop with a 255 lower bound
-                            LOG_CRITICAL("joint root frame descent failed for a scramble");
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    SearchManagerRuns(random_positions, scrambles, start_frames, event_callback, run_offset);
+    SearchManagerRuns(random_positions, scrambles, event_callback, run_offset);
 }
 
 
 // solves a single user input position (no scramble, run index 0)
-void SearchManagerCustom(const State& state, const joint::Frame& start_frame, const SearchEventCallback& event_callback) {
-    SearchManagerRuns({state}, {std::vector<uint8_t>()}, {start_frame}, event_callback, 0);
+void SearchManagerCustom(const State& state, const SearchEventCallback& event_callback) {
+    SearchManagerRuns({state}, {std::vector<uint8_t>()}, event_callback, 0);
 }

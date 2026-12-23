@@ -148,8 +148,7 @@ __global__ void DeviceLeafSearch (const uint8_t* d_starting_depths,
         State child_state;
         joint::DStateUpdate(state, entry, child_state);
         num_position_thread++;
-        // the frame update aborts as soon as a value reaches the prune
-        // bound (the child cannot survive it)
+        // the frame update aborts once a value reaches the prune bound
         const int remaining =
             int(cur_depth) - int(reg_rotations.idx) - 1 - int(starting_depth);
         joint::Frame child_frame;

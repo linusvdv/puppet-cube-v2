@@ -17,12 +17,8 @@ constexpr uint32_t kRowArea = uint32_t(corner::kNumSlots) * 16 + 2;  // the row 
 // the demo rotation order (legality is closed under the 9 opposite-face
 // pairs, so a 4-bit pair field + the row parity encode the rotation):
 // pairs (R,L),(R',L'),(U,D),(U',D'),(F,B),(F',B'),(M,M'),(E,E'),(S,S').
-// The permutation is an involution swapping 1<->2, 5<->6, 9<->10 (identity
-// elsewhere), computed as branchless arithmetic instead of the old
-// constant-cache arrays (whose divergent-index reads showed up as a stall
-// source in the ncu profile; measured end-to-end neutral on the RTX 4070
-// - the reads were hidden behind the L2-bound critical path). Valid for
-// 0 <= r < 18 in both directions.
+// The demo<->standard permutation is an involution swapping 1<->2, 5<->6,
+// 9<->10 (identity elsewhere), valid for 0 <= r < 18 in both directions.
 CUBE_HOST_DEVICE constexpr inline uint8_t RotNewStdMap(uint8_t r) {
     const unsigned x = r;
     // (x & 3) - 1 wraps to a huge value unless x & 3 is 1 or 2; x >> 2 < 3
@@ -32,13 +28,10 @@ CUBE_HOST_DEVICE constexpr inline uint8_t RotNewStdMap(uint8_t r) {
 }
 
 
-// the 6 heuristic-only cross face pairs: probe kNumProbes+t combines one
-// half of each of two DIFFERENT matching cfgs (half = 2*matching probe +
-// position within that pair) and reads the face-pair slice of edges
-// (edge_a, edge_b). Together with the 6 matching probes (themselves face
-// pairs) the frame tracks all 12 face pairs - the state (and with it the
-// transposition table) stays the 6 matching cfgs. Exposed as a function,
-// not a constexpr array: the device code must not odr-use namespace scope
+// the 6 cross face pairs (heuristic-only probes): probe kNumProbes+t
+// combines one half of each of two DIFFERENT matching cfgs (half =
+// 2*matching probe + position within that pair). A function instead of a
+// constexpr array: the device code must not odr-use namespace scope
 // objects.
 struct CrossProbe {
     uint8_t half_a, half_b;  // 2*j + pos into the state's pairs
@@ -74,11 +67,8 @@ CUBE_HOST_DEVICE inline uint16_t CrossPairCfg(const State& state, int t) {
 
 
 // the joint heuristic values of a state, carried alongside it through the
-// search. The tables store the distances mod 3 only (2.84 GiB instead of
-// 12 GB), so an exact value can only be recovered from the parent's exact
-// value - the values are a pure function of the state (which is why they
-// never have to enter the transposition table: two paths reaching the same
-// state have the same values), carried for speed. Values 0..5 belong to
+// search: the tables store the distances mod 3 only, so an exact value can
+// only be recovered from the parent's exact value. Values 0..5 belong to
 // the state's matching probes, 6..11 to the cross face pairs.
 struct Frame {
     uint8_t value[kNumHeurProbes];
@@ -181,13 +171,9 @@ inline void StateUpdate(const State& parent, const RowEntry& entry, State& child
 
 
 // the value half of the child update (AFTER StateUpdate, on the already
-// built child state): 6 matching probe chains plus the 6 cross face pairs
-// (cfg assembled from the child's matching cfgs) - each an independent
-// rel -> 2-bit read in the child's heuristic row -> mod-3 recovery from
-// the parent's exact value. Returns false (a partial frame the caller
-// discards) as soon as a value reaches prune_bound - the child cannot
-// survive the depth bound then, so the remaining lookups are skipped
-// (255 = never prune; the frontier search needs complete frames)
+// built child state): the 12 probe chains (the cross cfgs assembled from
+// the child's matching cfgs). Returns false - a partial frame the caller
+// discards - once a value reaches prune_bound; 255 = never prune.
 inline bool FrameUpdate(const State& child, const Frame& parent_frame,
                         const RowEntry& entry, Frame& child_frame,
                         uint8_t prune_bound = 255) {
@@ -248,12 +234,10 @@ bool Rotate(State& state, Frame& frame, uint8_t rot);
 
 
 // the frame values after applying moves (standard rotations) from the
-// solved state - the exact values chain from the solved zeros (scramble
-// roots)
+// solved state (the chain ground truth of the validation)
 Frame FrameAfterMoves(const std::vector<uint8_t>& moves);
 
-// the frame values at an arbitrary state: they come from a per-probe
-// residue descent to the solved joint state (user input roots; ~0.1-0.5 ms).
-// Returns a frame with value 255 on failure.
+// the frame values at an arbitrary state: a per-probe residue descent to
+// the solved joint state. Returns a frame with value 255 on failure.
 Frame RootFrame(const State& state);
 }

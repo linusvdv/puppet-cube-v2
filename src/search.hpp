@@ -18,10 +18,9 @@ using SearchBarrier = std::barrier<>;
 
 
 // one node flowing through the search: the compact state, the joint
-// heuristic frame and the depth. The frame is a pure function of the state
-// (carried because the mod 3 storage can only recover exact values from the
-// parent's) - which is also why it never enters the transposition table:
-// two paths reaching the same state have the same frame.
+// heuristic frame (never enters the transposition table - it is a pure
+// function of the state, carried because the mod 3 storage can only
+// recover exact values from the parent's) and the depth
 struct SearchNode {
     State state;
     joint::Frame frame;
@@ -84,5 +83,5 @@ extern SearchIterationHook search_iteration_hook;
 
 void SearchManager(const SearchEventCallback& event_callback = nullptr,
                    size_t run_offset = 0);
-void SearchManagerCustom(const State& state, const joint::Frame& start_frame,
+void SearchManagerCustom(const State& state,
                          const SearchEventCallback& event_callback = nullptr);

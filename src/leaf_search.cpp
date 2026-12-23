@@ -94,9 +94,7 @@ void CpuLeafDFS (State state, joint::Frame frame, uint8_t starting_depth, uint8_
         // the child node (a local - a pruned child is simply discarded)
         joint::StateUpdate(states[idx], entry, states[idx+1]);
         num_positions++;
-        // the frame update aborts as soon as a value reaches the prune
-        // bound (the child cannot survive it) - the max over the surviving
-        // values is then below the bound by construction
+        // the frame update aborts once a value reaches the prune bound
         const int remaining = int(cur_depth) - int(idx) - 1 - int(starting_depth);
         if (!joint::FrameUpdate(states[idx+1], frames[idx], entry, frames[idx+1],
                                 uint8_t(remaining > 0 ? remaining : 0))) {

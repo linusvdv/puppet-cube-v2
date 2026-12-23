@@ -203,7 +203,7 @@ void SolvePosition (const std::vector<PlacementTuple>& corners, const std::vecto
 
     {
         py::gil_scoped_release release;
-        SearchManagerCustom(result.state, result.frame, MakeTrampoline(event_callback));
+        SearchManagerCustom(result.state, MakeTrampoline(event_callback));
     }
 }
 

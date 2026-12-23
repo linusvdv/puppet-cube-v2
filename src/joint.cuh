@@ -97,11 +97,9 @@ __device__ __forceinline__ bool DFrameUpdate(const State& child, const Frame& pa
 }
 
 
-// recovers the parent node (state + frame values) from the child after the
-// STANDARD rotation std_rot was made: the inverse corner rotation, the
-// inverse pair transition (pair_trans[rev] inverts pair_trans[rot]) and the
-// mod-3 recovery of the values at the restored parent. For the walk backs
-// (the resumable per-thread state has no node stack).
+// recovers the parent node (state + frame values) after the STANDARD
+// rotation std_rot was made, for the walk backs (the resumable per-thread
+// state has no node stack)
 __device__ __forceinline__ void DRevertNode(State& state, Frame& frame, uint8_t std_rot) {
     const uint8_t rev = uint8_t(std_rot ^ 1);
     corner::DRotate(state.corner_slot, state.corner_sym, rev);

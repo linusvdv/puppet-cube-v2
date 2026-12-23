@@ -62,10 +62,7 @@ constexpr std::array<std::pair<uint8_t, uint8_t>, kNumSlices> kFacePairs{{
 }};
 
 
-// pins GetCrossProbe to the matching + face-pair structure: every half of
-// the state's matching cfgs is used exactly once, the two halves of a
-// cross probe belong to different matching probes, the claimed edges sit
-// at the claimed halves and every cross pair is a face pair
+// pins GetCrossProbe to the matching + face-pair structure
 constexpr bool CrossProbesCheck() {
     bool used[kNumProbes * 2] = {};
     for (int t = 0; t < kNumCrossProbes; t++) {
@@ -755,9 +752,7 @@ Frame RootFrame(const State& state) {
                     next_slot = slot_image_flag[next_slot][sc >> 3];
                 }
                 const uint8_t demo_rot = rot_change[sym][conj];
-                // the pair transition (the edge_change rows are identical
-                // for every probe - the piece level transition does not
-                // depend on which pair is tracked)
+                // the edge_change rows are identical for every probe
                 const uint16_t next_cfg = edge_change[demo_rot][j < kNumProbes ? j : 0][cfg];
                 const uint8_t bits = ProbeResidue(next_slot, next_sym, next_cfg, j);
                 if (bits == uint8_t((r + 2) % 3)) {

@@ -18,15 +18,12 @@ using Vec3i = std::array<int, 3>;
 using Mat3i = std::array<std::array<int, 3>, 3>;
 
 
-// glibc raises its mmap threshold dynamically (up to 32 MB) whenever a large
-// mapping is freed - after the precomputation frees its first big buffer the
-// medium sized per thread buffers (e.g. the corner heuristic BFS frontiers,
-// ~280 MB total) would land in per thread arenas instead, and freed arena
-// memory is never returned to the os (the generation path ended ~0.5 GB
-// heavier than the file read path). a FIXED low threshold makes every larger
-// allocation an own mapping: freed = returned. call once per process before
-// the precomputation (measured: no runtime cost, the generation output is
-// unaffected - it only changes the allocation policy).
+// glibc raises its mmap threshold dynamically (up to 32 MB) whenever a
+// large mapping is freed - after the precomputation frees its first big
+// buffer, the medium sized per-thread buffers would land in per-thread
+// arenas instead, and freed arena memory is never returned to the os. A
+// fixed low threshold makes every larger allocation an own mapping:
+// freed = returned. Call once per process, before the precomputation.
 inline void FixAllocatorThreshold() {
 #ifdef __GLIBC__
     mallopt(M_MMAP_THRESHOLD, 128*1024);

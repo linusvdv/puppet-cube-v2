@@ -68,10 +68,6 @@ constexpr State kNonLegalState = [] {
 }();
 
 
-// the CUBE_HOST_DEVICE macro at the top of this header marks the free
-// arithmetic functions below as shared host/device code
-
-
 // unpacks a pair cfg back into (slot, marker index) of both tracked edges
 // (the inverse of PackPair) - used to assemble cross pair cfgs from the
 // tracked matching cfgs
