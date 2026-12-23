@@ -54,6 +54,13 @@ uint8_t sym_change_cnt = 0;
 // so it is loaded lazily (the search never touches it).
 std::vector<uint32_t> raw_to_state;
 
+// [slot*6 + sym] -> (slot' << 3) | sym': the encoding of the raw state
+// sym^-1 . R_slot . sym (R_slot = the witness-0 raw state of the slot).
+// The identity on live (slot, sym) combos, the reachable escape for the
+// phantom combos. Built with the module and saved to its own file; the
+// joint module's heuristic generation reads it and frees it.
+std::vector<uint32_t> conj_state;
+
 
 uint64_t GetHeuristic(uint32_t slot, uint8_t sym) {
     return word[size_t(slot)*kNumSym + sym];
@@ -96,6 +103,27 @@ uint32_t RawToState(uint16_t pos, uint16_t orient) {
     return raw_to_state[size_t(pos)*kNumOrient + orient];
 }
 
+// lazy load for partial regenerations (corner tables from files, joint
+// heuristic regenerated - the joint module's generation reads conj_state)
+void EnsureConjState() {
+    if (!conj_state.empty()) {
+        return;
+    }
+    if (no_file_io) {
+        LOG_CRITICAL("Corner Conj State table was not generated");
+    }
+    const std::string path = GetFilePath("corner_conj_state.bin");
+    std::FILE* read_file = std::fopen(path.c_str(), "rb");
+    if (!read_file) {
+        LOG_CRITICAL("cannot open", path, "- delete the precomputation files to regenerate them");
+    }
+    conj_state.resize(size_t(kNumSlots)*kNumSym);
+    if (std::fread(conj_state.data(), sizeof(uint32_t), conj_state.size(), read_file) != conj_state.size()) {
+        LOG_CRITICAL("was not able to read file", path);
+    }
+    std::fclose(read_file);
+}
+
 
 // ============================ the build =====================================
 //
@@ -114,6 +142,8 @@ uint32_t RawToState(uint16_t pos, uint16_t orient) {
 // 6. the final tables: slot_move (the canonical member's transition,
 //    legality, the witness change), slot_image, word (via the final
 //    Rotate), raw_to_state.
+// 7. conj_state: the witness-conjugated rep encodings (the joint module's
+//    orbit derivation reads them for the phantom (slot, sym) combos).
 //
 // The build is sequential on purpose: the slot ids are assigned in BFS
 // discovery order, so any parallelization has to reproduce this order
@@ -762,6 +792,54 @@ struct ModuleBuild {
                 word[size_t(id)*kNumSym + sym] = w;
             }
         }
+
+        // ---- stage 7: the witness-conjugated rep encodings ----
+        // conj_state[slot*6 + sym] = the encoding of the raw state
+        // sym^-1 . R_slot . sym - the state the joint BFS's orbit identity
+        // addresses at (slot, sym). Live combos must be fixed points (the
+        // witness convention), phantom combos get their reachable escape.
+        {
+            const uint32_t num_slots = uint32_t(slot_value.size());
+            std::vector<std::pair<uint16_t, uint16_t>> rep(size_t(num_slots),
+                                                           {0xFFFF, 0xFFFF});
+            for (uint16_t pos = 0; pos < kNumPos; pos++) {
+                for (uint16_t orient = 0; orient < kNumOrient; orient++) {
+                    const uint32_t v = raw_to_state[size_t(pos)*kNumOrient + orient];
+                    if (v != kIllegalMove && (v & 7) == 0) {
+                        rep[v >> 3] = {pos, orient};
+                    }
+                }
+            }
+            conj_state.assign(size_t(num_slots)*kNumSym, kIllegalMove);
+            for (uint32_t id = 0; id < num_slots; id++) {
+                const auto [pos, orient] = rep[id];
+                if (pos == 0xFFFF) {
+                    LOG_CRITICAL("corner conj_state: slot without a witness-0 state", id);
+                }
+                for (int sym = 0; sym < kNumSym; sym++) {
+                    const uint8_t inv = sym_inv[sym];
+                    const uint16_t cpos = piece_geometry::PosPermToLehmerPos(
+                        ConjugatePosition(DecodePerm8(pos), inv));
+                    const uint16_t corient = FrameChange(orient, inv, pos_to_chi[pos]);
+                    conj_state[size_t(id)*kNumSym + sym] =
+                        raw_to_state[size_t(cpos)*kNumOrient + corient];
+                }
+            }
+            uint64_t bad = 0;
+            for (uint32_t v : raw_to_state) {
+                if (v != kIllegalMove && conj_state[(v >> 3)*kNumSym + (v & 7)] != v) {
+                    bad++;
+                }
+            }
+            for (uint32_t v : conj_state) {
+                if (v == kIllegalMove) {
+                    bad++;
+                }
+            }
+            if (bad != 0) {
+                LOG_CRITICAL("corner conj_state validation", uint64_t(bad), "mismatches");
+            }
+        }
     }
 };
 
@@ -790,6 +868,21 @@ void Init() {
                 }
                 raw_to_state.clear();
                 raw_to_state.shrink_to_fit();
+            }
+            // the witness-conjugated rep table has its own file too; it is
+            // kept in memory - the joint module's generation reads it and
+            // frees it (lazy-loaded by corner::EnsureConjState otherwise)
+            if (!no_file_io) {
+                const std::string path = GetFilePath("corner_conj_state.bin");
+                if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
+                    if (std::fwrite(conj_state.data(), sizeof(uint32_t), conj_state.size(), write_file) != conj_state.size()) {
+                        LOG_ERROR("failed to write full file for corner_conj_state.bin");
+                    }
+                    std::fclose(write_file);
+                }
+                else {
+                    LOG_ERROR("not able to save corner_conj_state.bin");
+                }
             }
         },
         "corner_slot_move.bin", slot_move, size_t(kNumSlots),

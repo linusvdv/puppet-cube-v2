@@ -33,4 +33,11 @@ bool Rotate(uint32_t& slot, uint8_t& sym, uint8_t rot);
 // raw (pos, orient) -> (slot << 3) | sym for the user input conversion;
 // kIllegalMove if the raw corner state is not reachable (bandaged)
 uint32_t RawToState(uint16_t pos, uint16_t orient);
+
+// [slot*6 + sym] -> the encoding of sym^-1 . R_slot . sym: the identity on
+// live combos, the reachable escape for the phantom combos. Generated with
+// the module and saved to its own file (corner_conj_state.bin); the joint
+// module's heuristic generation reads it (EnsureConjState) and frees it.
+extern std::vector<uint32_t> conj_state;
+void EnsureConjState();
 }

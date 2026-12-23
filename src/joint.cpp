@@ -235,6 +235,15 @@ void BuildPairModel() {
             }
         }
     }
+    for (int s = 0; s < corner::kNumSym; s++) {  // the slice finishing passes
+        std::array<bool, kPairCfg> seen{};       // relabel cfgs bijectively
+        for (uint32_t i = 0; i < kPairCfg; i++) {
+            if (seen[pair_conj[s][i]]) {
+                LOG_CRITICAL("joint pair model: pair_conj is not a bijection");
+            }
+            seen[pair_conj[s][i]] = true;
+        }
+    }
 }
 
 
@@ -300,43 +309,54 @@ void InitProbeTables() {
 
 
 // ==================== the joint BFS + the slices ====================
-// For each of the 12 face pairs a full BFS over (slot, sym, pair cfg) -
-// 1,922,856 x 6 x 528 states, one byte each - then the sym=0 rows are the
-// slice (the pointwise orbit identity: d_t(X, e) = d_{g(t)}(gXg^-1,
-// relabel_g(e)) - validated in statistics/orbit_identity_test.cpp), packed
-// mod 3 into the heuristic rows. Only this packed table is persisted.
+// Two BFS runs (one per face-pair orbit) fill the packed table directly.
+// The pointwise orbit identity d_t(X, e) = d_{g(t)}(gXg^-1, relabel_g(e))
+// (validated in statistics/orbit_identity_test.cpp) with g = the witness
+// sym turns the sym=sigma plane of the rep pair t's BFS into the sym=0
+// slice of probe sigma(t): storing the BFS state (slot, sigma, cfg) at
+// heuristic[slot]'s row of slice sigma(t) leaves every LIVE (slot, sigma)
+// row exactly at its final position. Distances live as 2-bit residues
+// (0 = unfilled, residue+1 = filled) while the BFS runs; FinishOrbit then
+// applies the field transform (residue+1 -> residue) and the cfg relabel
+// per row in place, and every PHANTOM (slot, sigma) row (no raw state
+// encodes it - its data is the conjugate sigma^-1 R_slot sigma) copies
+// that conjugate's final row via corner::conj_state. The residue scan
+// also matches stale frontier members (filled levels congruent mod 3);
+// they only ever find filled targets, and the fill count (vs
+// kExpectedJoint) terminates the BFS. Peak memory is the 3.05 GB output
+// itself plus the corner tables - the old 5.67 GiB byte-per-state BFS
+// array and the 1.01 GB slice copy are gone.
 
-std::unique_ptr<uint8_t[]> raw_dist;  // [(slot*6 + sym)*528 + cfg]
+constexpr uint32_t kSliceWords = kPairCfg / 16;  // 528 2-bit fields
 
 
-int RunRawBfs(uint8_t a, uint8_t b) {
+int RunOrbitBfs(int rep, const std::array<uint8_t, corner::kNumSym>& slice_of_sym) {
+    const auto [a, b] = kFacePairs[rep];
     const uint16_t home = PackPair(a, 0, b, 0);
-    const uint64_t size = uint64_t(corner::kNumSlots) * 6 * kPairCfg;
-    ParallelFor(size, 32ull << 20, [&](uint64_t lo, uint64_t hi) {
-        std::memset(raw_dist.get() + lo, 255, hi - lo);
-    });
-    raw_dist[uint64_t(0) * 6 * kPairCfg + home] = 0;  // the solved slot is 0
-    int level = 0;
-    for (;; level++) {
+    // seed: the solved slot 0, witness 0, at field value (0 % 3) + 1
+    uint32_t* seed_row = heuristic[0].data() + slice_of_sym[0]*kSliceWords;
+    seed_row[home >> 4] |= 1u << ((home & 15) << 1);
+    uint64_t filled = 1;
+    for (int level = 0;; level++) {
+        const uint8_t want = uint8_t(level % 3 + 1);
+        const uint8_t nxt = uint8_t((level + 1) % 3 + 1);
         std::atomic<uint64_t> found{0};
-        const uint64_t pattern = 0x0101010101010101ull * uint64_t(uint8_t(level));
         ParallelFor(corner::kNumSlots, 192, [&](uint64_t lo, uint64_t hi) {
             uint64_t local_found = 0;
             uint16_t list[kPairCfg];
             for (uint64_t slot = lo; slot < hi; slot++) {
-                for (int sym = 0; sym < 6; sym++) {
-                    const uint64_t base = (slot * 6 + uint64_t(sym)) * kPairCfg;
+                for (int sym = 0; sym < corner::kNumSym; sym++) {
+                    uint32_t* row = heuristic[slot].data() +
+                                    slice_of_sym[sym]*kSliceWords;
                     uint32_t cnt = 0;
-                    for (uint32_t w = 0; w < kPairCfg / 8; w++) {
-                        uint64_t word;
-                        std::memcpy(&word, raw_dist.get() + base + w * 8, 8);
-                        const uint64_t x = word ^ pattern;
-                        if (((x - 0x0101010101010101ull) & ~x &
-                             0x8080808080808080ull) != 0) {
-                            const uint8_t* row = raw_dist.get() + base;
-                            for (uint32_t e = w * 8; e < w * 8 + 8; e++) {
-                                if (row[e] == level) {
-                                    list[cnt++] = uint16_t(e);
+                    for (uint32_t wi = 0; wi < kSliceWords; wi++) {
+                        const uint32_t word = std::atomic_ref<uint32_t>(
+                                                  row[wi]).load(std::memory_order_relaxed);
+                        const uint32_t x = word ^ (want * 0x55555555u);
+                        if (((x | (x >> 1)) & 0x55555555u) != 0x55555555u) {
+                            for (uint32_t i = 0; i < 16; i++) {
+                                if (((word >> (i << 1)) & 3u) == want) {
+                                    list[cnt++] = uint16_t((wi << 4) + i);
                                 }
                             }
                         }
@@ -350,14 +370,18 @@ int RunRawBfs(uint8_t a, uint8_t b) {
                         if (!corner::Rotate(nslot, nsym, uint8_t(rot))) {
                             continue;
                         }
-                        uint8_t* nrow = raw_dist.get() +
-                                        (uint64_t(nslot) * 6 + nsym) * kPairCfg;
+                        uint32_t* nrow = heuristic[nslot].data() +
+                                         slice_of_sym[nsym]*kSliceWords;
                         const uint16_t* tr = pair_trans[rot].data();
-                        const uint8_t nxt = uint8_t(level + 1);
                         for (uint32_t i = 0; i < cnt; i++) {
                             const uint16_t e2 = tr[list[i]];
-                            if (nrow[e2] == 255) {
-                                nrow[e2] = nxt;
+                            const uint32_t shift = (e2 & 15) << 1;
+                            std::atomic_ref<uint32_t> aw(nrow[e2 >> 4]);
+                            if ((aw.load(std::memory_order_relaxed) &
+                                 (3u << shift)) == 0 &&
+                                (aw.fetch_or(uint32_t(nxt) << shift,
+                                             std::memory_order_relaxed) &
+                                 (3u << shift)) == 0) {
                                 local_found++;
                             }
                         }
@@ -368,9 +392,15 @@ int RunRawBfs(uint8_t a, uint8_t b) {
                 found.fetch_add(local_found, std::memory_order_relaxed);
             }
         });
-        LOG_EXTRA("Joint pair", int(a), int(b), "depth", level, ":", found.load());
+        LOG_EXTRA("Joint orbit", rep, "depth", level, ":", found.load());
+        filled += uint64_t(found.load());
+        if (filled == kExpectedJoint) {
+            // level's expansion filled the distance level+1 states
+            return level + 2;
+        }
         if (found == 0) {
-            return level;
+            LOG_CRITICAL("joint BFS stuck at", uint64_t(filled), "/",
+                         uint64_t(kExpectedJoint));
         }
         if (level >= 250) {
             LOG_CRITICAL("joint BFS depth overflow");
@@ -379,52 +409,94 @@ int RunRawBfs(uint8_t a, uint8_t b) {
 }
 
 
-void BuildSlices() {
-    raw_dist = std::make_unique<uint8_t[]>(
-        size_t(uint64_t(corner::kNumSlots) * 6 * kPairCfg));
-    heuristic.assign(corner::kNumSlots, {});
-    for (int j = 0; j < kNumSlices; j++) {
-        const auto [a, b] = kFacePairs[j];
-        const int levels = RunRawBfs(a, b);
-        // the honest slice = the sym=0 rows (stride 3168, 528 bytes/slot)
-        auto slice = std::make_unique<uint8_t[]>(
-            size_t(uint64_t(corner::kNumSlots) * kPairCfg));
-        ParallelFor(corner::kNumSlots, 4096, [&](uint64_t lo, uint64_t hi) {
-            for (uint64_t s = lo; s < hi; s++) {
-                std::memcpy(slice.get() + s * kPairCfg,
-                            raw_dist.get() + (s * 6) * kPairCfg, kPairCfg);
-            }
-        });
-        std::atomic<uint64_t> visited{0};
-        ParallelFor(uint64_t(corner::kNumSlots) * 6 * kPairCfg, 1ull << 20,
-                    [&](uint64_t lo, uint64_t hi) {
-                        uint64_t local = 0;
-                        for (uint64_t i = lo; i < hi; i++) {
-                            if (raw_dist[i] != 255) {
-                                local++;
-                            }
-                        }
-                        if (local != 0) {
-                            visited.fetch_add(local, std::memory_order_relaxed);
-                        }
-                    });
-        if (visited != kExpectedJoint) {
-            LOG_CRITICAL("joint BFS reachability mismatch", uint64_t(visited.load()), "/", uint64_t(kExpectedJoint));
-        }
-        // pack into the module-order rows
-        ParallelFor(corner::kNumSlots, 2048, [&](uint64_t lo, uint64_t hi) {
-            for (uint64_t s = lo; s < hi; s++) {
-                const uint8_t* row = slice.get() + s * kPairCfg;
-                uint64_t u = uint64_t(j) * kPairCfg;
-                uint32_t* w = heuristic[s].data();
-                for (uint32_t pc = 0; pc < kPairCfg; pc++, u++) {
-                    w[u >> 4] |= uint32_t((row[pc] % 3) << ((u & 15) << 1));
+void FinishOrbit(const std::array<uint8_t, corner::kNumSym>& slice_of_sym) {
+    // pass 1: every all-zero row is a phantom (slot, sym) combo - no raw
+    // state encodes it; its data is the conjugate conj_state[s*6+sym] =
+    // sigma^-1 R_slot sigma. The copy is RAW (same cfg positions): the
+    // transform below then treats it exactly like the conjugate's own live
+    // row. The detection must run on the BFS encoding - a live row can be
+    // all-ones (every distance = 0 mod 3) but never all-zero
+    const uint64_t kExpectedPhantom =
+        uint64_t(corner::kNumSlots)*corner::kNumSym - kExpectedJoint/kPairCfg;
+    std::atomic<uint64_t> phantom_cnt{0};
+    ParallelFor(corner::kNumSlots, 4096, [&](uint64_t lo, uint64_t hi) {
+        for (uint64_t s = lo; s < hi; s++) {
+            for (int sym = 0; sym < corner::kNumSym; sym++) {
+                uint32_t* row = heuristic[s].data() + slice_of_sym[sym]*kSliceWords;
+                bool phantom = true;
+                for (uint32_t wi = 0; wi < kSliceWords; wi++) {
+                    if (row[wi] != 0) {
+                        phantom = false;
+                        break;
+                    }
                 }
+                if (!phantom) {
+                    continue;
+                }
+                phantom_cnt.fetch_add(1, std::memory_order_relaxed);
+                const uint32_t enc = corner::conj_state[s*corner::kNumSym + sym];
+                const uint32_t* src = heuristic[enc >> 3].data() +
+                                      slice_of_sym[enc & 7]*kSliceWords;
+                std::memcpy(row, src, kSliceWords*sizeof(uint32_t));
             }
-        });
-        LOG_EXTRA("joint slice", j, "(", int(a), int(b), "):", levels, "levels");
+        }
+    });
+    if (phantom_cnt.load() != kExpectedPhantom) {
+        LOG_CRITICAL("joint phantom row count", uint64_t(phantom_cnt.load()), "/",
+                     uint64_t(kExpectedPhantom));
     }
-    raw_dist.reset();
+    // pass 2: per row in place the field transform (residue+1 -> residue,
+    // unfilled stays 0) and the cfg relabel
+    ParallelFor(corner::kNumSlots, 4096, [&](uint64_t lo, uint64_t hi) {
+        std::array<uint8_t, kPairCfg> vals{};
+        uint32_t words[kSliceWords];
+        for (uint64_t s = lo; s < hi; s++) {
+            for (int sym = 0; sym < corner::kNumSym; sym++) {
+                uint32_t* row = heuristic[s].data() + slice_of_sym[sym]*kSliceWords;
+                for (uint32_t e = 0; e < kPairCfg; e++) {
+                    vals[e] = uint8_t((row[e >> 4] >> ((e & 15) << 1)) & 3u);
+                }
+                const uint16_t* pc = pair_conj[sym].data();
+                std::memset(words, 0, sizeof(words));
+                for (uint32_t e = 0; e < kPairCfg; e++) {
+                    const uint16_t c = pc[e];
+                    words[c >> 4] |= (vals[e] != 0 ? uint32_t(vals[e] - 1) : 0)
+                                     << ((c & 15) << 1);
+                }
+                std::memcpy(row, words, sizeof(words));
+            }
+        }
+    });
+}
+
+
+void BuildSlices() {
+    heuristic.assign(corner::kNumSlots, {});
+    corner::EnsureConjState();
+    std::array<bool, kNumSlices> done{};
+    for (int rep = 0; rep < kNumSlices; rep++) {
+        if (done[rep]) {
+            continue;
+        }
+        // the orbit of kFacePairs[rep] under the 6 witness syms: sigma's
+        // BFS plane answers the slice FaceSlice(sigma, rep) (the face
+        // pairs' group stabilizers are trivial, so the 6 images differ)
+        std::array<uint8_t, corner::kNumSym> slice_of_sym{};
+        for (int s = 0; s < corner::kNumSym; s++) {
+            slice_of_sym[s] = uint8_t(FaceSlice(uint8_t(s), kFacePairs[rep].first,
+                                                kFacePairs[rep].second));
+            if (done[slice_of_sym[s]]) {
+                LOG_CRITICAL("joint orbit relabeling not injective at slice", rep);
+            }
+            done[slice_of_sym[s]] = true;
+        }
+        const int levels = RunOrbitBfs(rep, slice_of_sym);
+        FinishOrbit(slice_of_sym);
+        LOG_EXTRA("joint orbit", rep, "(", int(kFacePairs[rep].first),
+                  int(kFacePairs[rep].second), "):", levels, "levels");
+    }
+    corner::conj_state.clear();
+    corner::conj_state.shrink_to_fit();
 }
 
 
