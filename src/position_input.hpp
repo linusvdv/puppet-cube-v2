@@ -5,7 +5,6 @@
 #include <vector>
 
 #include "cube.hpp"
-#include "joint.hpp"
 
 
 namespace input {
@@ -41,7 +40,6 @@ enum class PositionError {
 struct PositionResult {
     bool ok = false;
     State state{};
-    joint::Frame frame{};  // the joint heuristic frame of the state (for the search)
     PositionError error = PositionError::kNone;
     std::string message;
 };

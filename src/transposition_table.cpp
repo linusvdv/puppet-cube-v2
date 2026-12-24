@@ -14,8 +14,7 @@ std::vector<Entry> tt_leaf; // NOLINT
 
 // the default entry is 16 bytes of 0xFF, so the clear is a plain memset
 // pattern (an std::fill over the struct is measurably slower than memset)
-template<typename T>
-inline void MemsetTT(T& target, size_t thread_idx, size_t num_threads) {
+inline void MemsetTT(std::vector<Entry>& target, size_t thread_idx, size_t num_threads) {
     uint8_t* data = reinterpret_cast<uint8_t*>(target.data());
     const uint64_t size = sizeof(Entry)*target.size();
     const uint64_t begin = (size*thread_idx)/num_threads;
@@ -23,10 +22,6 @@ inline void MemsetTT(T& target, size_t thread_idx, size_t num_threads) {
     std::memset(data + begin, 0xFF, end - begin);
 }
 
-void Clear() {
-    std::fill(tt.begin(), tt.end(), kDefaultTTEntry);
-    std::fill(tt_leaf.begin(), tt_leaf.end(), kDefaultTTEntry);
-}
 void Clear(size_t thread_idx, size_t num_threads) {
     MemsetTT(tt, thread_idx, num_threads);
     MemsetTT(tt_leaf, thread_idx, num_threads);

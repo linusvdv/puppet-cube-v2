@@ -3,6 +3,14 @@
 #include "rotation.hpp"
 
 
+// the device twins of the joint.hpp search-side helpers (RowDecode /
+// StateUpdate / FrameUpdate). The tables are addressed through flat
+// __constant__ pointers instead of the host's std::array globals, which is
+// why the logic is duplicated - EVERY change to the decode/update logic
+// must be mirrored here and in joint.hpp (the pure arithmetic in joint.hpp
+// - RotNewStdMap, CrossPairCfg, RecoverMod3's contract - is shared
+// verbatim through CUBE_HOST_DEVICE).
+
 namespace joint {
 
 extern __constant__ uint32_t* d_corner_change;
@@ -41,7 +49,7 @@ __device__ __forceinline__ DRowEntry DRowDecode(uint32_t base, uint8_t sym, uint
     ch.conj = uint8_t(((entry >> 27) << 1) + (i & 1));
     ch.demo_rot = d_rot_change[(size_t(sym) * kNumRot) + ch.conj];
     ch.std_rot = RotNewStdMap(ch.demo_rot);
-    ch.slot = entry & 0x1FFFFFu;
+    ch.slot = entry & corner::kSlotIdMask;
     const uint8_t sc = d_sym_change[(size_t(sym) * 32) + ((entry >> 22) & 31u)];
     ch.sym = uint8_t(sc & 7u);
     if (sc > 7u) {  // stabilizer successor (~3%)

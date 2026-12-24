@@ -163,13 +163,14 @@ struct RowEntry {
 
 // decodes row entry i of the row of (slot, sym) - i counts over the LEGAL
 // rotations (0..n_legal-1, ascending demo pairs). base = row_index[slot].
+// (device twin: DRowDecode in joint.cuh - mirror changes)
 inline RowEntry RowDecode(uint32_t base, uint8_t sym, uint32_t i) {
     RowEntry ch;
     const uint32_t entry = corner_change[base + i];
     ch.conj = uint8_t(((entry >> 27) << 1) + (i & 1));
     ch.demo_rot = rot_change[sym][ch.conj];
     ch.std_rot = RotNewStdMap(ch.demo_rot);
-    ch.slot = entry & 0x1FFFFFu;
+    ch.slot = entry & corner::kSlotIdMask;
     const uint8_t sc = sym_change[sym][(entry >> 22) & 31];
     ch.sym = uint8_t(sc & 7);
     if (sc > 7) {  // stabilizer successor (~3%)
@@ -182,6 +183,7 @@ inline RowEntry RowDecode(uint32_t base, uint8_t sym, uint32_t i) {
 // the state half of the child update: the corner part from the row entry
 // plus the 6 pair transitions (independent edge_change reads - cheap enough
 // to run before the transposition table check)
+// (device twin: DStateUpdate in joint.cuh - mirror changes)
 inline void StateUpdate(const State& parent, const RowEntry& entry, State& child) {
     child.corner_slot = entry.slot;
     child.corner_sym = entry.sym;
@@ -196,6 +198,7 @@ inline void StateUpdate(const State& parent, const RowEntry& entry, State& child
 // built child state): the 12 probe chains (the cross cfgs assembled from
 // the child's matching cfgs). Returns false - a partial frame the caller
 // discards - once a value reaches prune_bound; 255 = never prune.
+// (device twin: DFrameUpdate in joint.cuh - mirror changes)
 inline bool FrameUpdate(const State& child, const Frame& parent_frame,
                         const RowEntry& entry, Frame& child_frame,
                         uint8_t prune_bound = 255) {

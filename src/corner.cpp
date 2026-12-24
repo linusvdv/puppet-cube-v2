@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -9,8 +8,6 @@
 #include <numeric>
 #include <queue>
 #include <set>
-#include <thread>
-#include <unistd.h>
 #include <vector>
 
 #include "corner.hpp"
@@ -149,7 +146,6 @@ namespace {
 constexpr uint16_t kNumClasses = 6828; // 8!/5.905
 constexpr uint32_t kChiDim = 256;      // per-slot chi bits (even parity)
 constexpr uint32_t kFrameStride = kNumSym*kChiDim;
-constexpr uint32_t kExpectedReachable = 11382336;
 
 
 int Det3(const Mat3i& m) {
@@ -200,28 +196,8 @@ std::array<uint8_t, kNumCorners> DecodePerm8(uint16_t lehmer) {
 }
 
 
-// order-independent build steps run through this (the output never depends
-// on the chunking)
-template <class F>
-void ParallelFor(uint64_t items, uint64_t chunk, F&& fn) {
-    const uint64_t num_chunks = (items + chunk - 1) / chunk;
-    const int t = int(std::min<uint64_t>(std::thread::hardware_concurrency(),
-                                          num_chunks));
-    std::atomic<uint64_t> next{0};
-    std::vector<std::jthread> pool;
-    for (int i = 0; i < t; i++) {
-        pool.emplace_back([&] {
-            for (;;) {
-                const uint64_t c = next.fetch_add(1, std::memory_order_relaxed);
-                if (c >= num_chunks) {
-                    return;
-                }
-                fn(c * chunk, std::min(items, c * chunk + chunk));
-            }
-        });
-    }
-    pool.clear();
-}
+// order-independent build steps run through the shared ParallelFor
+// (utils.hpp; the output never depends on the chunking)
 
 
 struct ModuleBuild {
@@ -286,7 +262,9 @@ struct ModuleBuild {
         for (int t = 0; t < kNumCorners; t++) {
             prot[t] = protrusion_of[piece_at_slot[t]][t][digits[t]];
         }
-        // the protrusion collision check (same as the previous module)
+        // the protrusion collision check (same as the previous module):
+        // count the protrusions per (sign, axis pair, direction pair) cell
+        // and reject any cell with more than one
         std::array<std::array<std::array<std::array<int, 3>, 3>, 3>, 2> protrusion_cnt{};
         for (int i = 0; i < kNumCorners; i++) {
             Vec3i xyz_pos = idx_to_xyz_pos[i];
@@ -303,18 +281,30 @@ struct ModuleBuild {
                 }
             }
         }
-        return std::count_if(protrusion_cnt.front().front().front().begin(),
-                             protrusion_cnt.back().back().back().end(),
-                             [](int elm){return elm > 1;}) == 0;
+        for (const auto& sign_cnt : protrusion_cnt) {
+            for (const auto& axis_cnt : sign_cnt) {
+                for (const auto& dir_cnt : axis_cnt) {
+                    for (int elm : dir_cnt) {
+                        if (elm > 1) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     void Run(const piece_geometry::CornerPositionData& data) {
         auto profile_t0 = std::chrono::steady_clock::now();
         auto StageTime = [&](const char* tag) {
             const auto t1 = std::chrono::steady_clock::now();
+            // peak RSS (the same source as the MEMORY lines) - sbrk(0) was
+            // meaningless here: FixAllocatorThreshold sends every large
+            // allocation to mmap, so the program break never moves
             LOG_EXTRA("Corner stage", tag, "took",
-                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - profile_t0).count(), "ms, heap",
-                      uint64_t(reinterpret_cast<uintptr_t>(sbrk(0))));
+                      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - profile_t0).count(), "ms, peak RSS",
+                      uint64_t(getPeakRSS() / 1024 / 1024), "MB");
             profile_t0 = t1;
         };
         // ---- stage 1: rotations, corner data, the group ----
@@ -327,19 +317,9 @@ struct ModuleBuild {
             }
         }
         {
+            sym_mat = piece_geometry::CornerSymmetryGroup();
             Mat3i identity = {};
             identity[0][0] = identity[1][1] = identity[2][2] = 1;
-            Mat3i plane = {{{1, 0, 0}, {0, 0, 1}, {0, 1, 0}}};  // swaps y and z
-            Mat3i cycle = {{{0, 1, 0}, {0, 0, 1}, {1, 0, 0}}};   // 3-cycles the axes
-            Mat3i cur_plane = identity;
-            for (int i = 0; i < 2; i++) {
-                Mat3i cur_cycle = identity;
-                for (int j = 0; j < 3; j++) {
-                    sym_mat[i*3+j] = MatMul(cur_cycle, cur_plane);
-                    cur_cycle = MatMul(cur_cycle, cycle);
-                }
-                cur_plane = MatMul(cur_plane, plane);
-            }
             std::array<Mat3i, 48> mats{};
             std::map<Mat3i, uint8_t> mat_map;
             piece_geometry::InitMatSym(mats, mat_map);
@@ -1019,16 +999,11 @@ void Init() {
             // the raw state table has its own file: only the user input
             // conversion reads it, so it is loaded lazily at runtime
             if (!no_file_io) {
-                const std::string path = GetFilePath("corner_raw_to_state.bin");
-                if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
-                    if (std::fwrite(raw_to_state.data(), sizeof(uint32_t), raw_to_state.size(), write_file) != raw_to_state.size()) {
-                        LOG_ERROR("failed to write full file for corner_raw_to_state.bin");
-                    }
-                    std::fclose(write_file);
-                }
-                else {
-                    LOG_ERROR("not able to save corner_raw_to_state.bin");
-                }
+                SaveFileAtomic("[1/3] Corner Module", GetFilePath("corner_raw_to_state.bin"),
+                    [&](std::FILE* write_file) {
+                        return std::fwrite(raw_to_state.data(), sizeof(uint32_t),
+                                           raw_to_state.size(), write_file) == raw_to_state.size();
+                    });
                 raw_to_state.clear();
                 raw_to_state.shrink_to_fit();
             }
@@ -1040,16 +1015,11 @@ void Init() {
             // kept in memory - the joint module's generation reads it and
             // frees it (lazy-loaded by corner::EnsureConjState otherwise)
             if (!no_file_io) {
-                const std::string path = GetFilePath("corner_conj_state.bin");
-                if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
-                    if (std::fwrite(conj_state.data(), sizeof(uint32_t), conj_state.size(), write_file) != conj_state.size()) {
-                        LOG_ERROR("failed to write full file for corner_conj_state.bin");
-                    }
-                    std::fclose(write_file);
-                }
-                else {
-                    LOG_ERROR("not able to save corner_conj_state.bin");
-                }
+                SaveFileAtomic("[1/3] Corner Module", GetFilePath("corner_conj_state.bin"),
+                    [&](std::FILE* write_file) {
+                        return std::fwrite(conj_state.data(), sizeof(uint32_t),
+                                           conj_state.size(), write_file) == conj_state.size();
+                    });
             }
         },
         "corner_slot_move.bin", slot_move, size_t(kNumSlots),

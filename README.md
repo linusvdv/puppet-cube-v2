@@ -22,7 +22,6 @@ An optimal solver for the Puppet Cube V2, a shapeshifting variant of the Rubik's
 
 - **Optimal solving.** Search with precomputed heuristics and a tablebase, with proof of optimality.
 - **GPU or CPU.** The CUDA search is the fast path. A CPU-only search is available when no GPU is present.
-- **Low-memory mode.** A compile-time option cuts memory use to roughly a third, at the cost of speed.
 - **3D viewer.** A Qt/pyrender GUI replays scrambles and solutions while the solver keeps running.
 - **Custom positions.** Any cube state can be painted in the built-in editor; the solver checks that it is legal and finds a provably optimal solution for it.
 
@@ -33,17 +32,15 @@ An optimal solver for the Puppet Cube V2, a shapeshifting variant of the Rubik's
 - Optional: Python 3 for the GUI (the setup script installs the Python packages)
 - Network access during the first configure, which downloads [parallel-hashmap](https://github.com/greg7mdp/parallel-hashmap)
 
-The solver needs large precomputed tables. The memory use depends on how you build it:
+The solver needs large precomputed tables (about 26 GB on disk, generated automatically on the first start — this takes well under a minute and peaks at roughly 4.7 GB of RAM). The memory use at the default settings:
 
-|                        | Default build | `REDUCE_MEMORY=ON` |
-|------------------------|---------------|--------------------|
-| Disk (`precomputation/`) | ~8 GB       | ~2.6 GB            |
-| RAM                    | ~10 GB        | ~4.5 GB            |
-| GPU memory             | ~8 GB         | ~2.5 GB            |
+|                        | Default build |
+|------------------------|---------------|
+| Disk (`precomputation/`) | ~26 GB      |
+| RAM                    | ~4.3 GB       |
+| GPU memory             | ~4 GB         |
 
-These are the values for the default tablebase depth. Deeper tablebases need more (`--tb_depth 9` uses about 40 GB of RAM). GPU memory is only needed for the CUDA search.
-
-The tables are generated automatically on the first start if they are missing. This takes about 5 minutes for the default build (with a peak of roughly 20 GB of RAM) and under a minute with `REDUCE_MEMORY=ON`.
+Deeper tablebases need more (`--tb_depth 9` uses about 40 GB of RAM). GPU memory is only needed for the CUDA search. The transposition table size (`--tt_size`, 64 MB by default) is a quality knob, not a correctness one — identity is exact at any size.
 
 ## Build
 
@@ -62,7 +59,6 @@ The binary is written to `build/bin/PuppetCubeV2`.
 | Option | Effect |
 |--------|--------|
 | `-DUSE_CUDA=OFF` | Build without CUDA (CPU search only) |
-| `-DREDUCE_MEMORY=ON` | Use two small edge heuristics instead of the large one (less memory, slower) |
 | `-DBUILD_PYTHON=OFF` | Skip the Python module and the GUI dependency |
 | `-DCMAKE_CUDA_COMPILER=<path>` | Select a specific `nvcc` |
 | `-DCUDA_ARCH=<n>` | Select the GPU architecture, e.g. `90` |
@@ -71,7 +67,7 @@ The binary is written to `build/bin/PuppetCubeV2`.
 Options can be combined, for example:
 
 ```bash
-cmake -B build -DUSE_CUDA=OFF -DBUILD_PYTHON=OFF -DREDUCE_MEMORY=ON
+cmake -B build -DUSE_CUDA=OFF -DBUILD_PYTHON=OFF
 cmake --build build -j
 ```
 

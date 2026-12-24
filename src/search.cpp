@@ -26,6 +26,10 @@
 
 
 using Frontier = std::vector<std::vector<std::vector<SearchNode>>>;
+// the frontier is bucketed by the joint heuristic value. Generously sized:
+// the heuristic is admissible, so its values stay below the cube diameter
+// (the hardest known positions are depth 31) - but the bucket index is
+// unchecked, hence the hard guard at the insertion below.
 constexpr int kNumHeuristicLayers = 60;
 
 // see search.hpp - nullptr unless the web binding installs it
@@ -214,6 +218,9 @@ void DFSNextFrontierSearch (const SearchNode& node, Frontier& next_frontier,
 
     if (frontier_insert) {
         const uint8_t heuristic = joint::MaxHeuristic(node.frame);
+        if (heuristic >= kNumHeuristicLayers) {
+            LOG_CRITICAL("heuristic value exceeds the frontier layer count");
+        }
         next_frontier[heuristic][thread_idx].push_back(node);
     }
 }

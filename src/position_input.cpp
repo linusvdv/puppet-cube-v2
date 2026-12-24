@@ -360,11 +360,12 @@ PositionResult ConvertPosition(const std::vector<PiecePlacement>& corners,
                                          edge_perm[b], slot_markers[edge_perm[b]]);
     }
 
-    // the joint heuristic frame values of the position: a per-probe residue
-    // descent to the solved joint state
-    result.frame = joint::RootFrame(result.state);
+    // the joint heuristic frame values of the position must descend (the
+    // search recomputes the frame itself - this only validates that the
+    // converted state is a reachable root)
+    const joint::Frame frame = joint::RootFrame(result.state);
     for (int j = 0; j < joint::kNumHeurProbes; j++) {
-        if (result.frame.value[j] == 255) {
+        if (frame.value[j] == 255) {
             result.ok = false;
             result.error = PositionError::kInternal;
             result.message = "joint heuristic descent failed for the position";

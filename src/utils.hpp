@@ -1,9 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef __GLIBC__
@@ -131,6 +135,55 @@ inline std::string GetFilePath (std::string file_name) {
 }
 
 
+// runs fn over [0, items) in fixed-size chunks on a thread pool. For the
+// order-independent build steps of the precomputation generation (the
+// output must never depend on the chunking). Uses every hardware thread
+// regardless of -t: the generation is a one-time cost and the searches
+// only start after it finishes.
+template <class F>
+inline void ParallelFor(uint64_t items, uint64_t chunk, F&& fn) {
+    const uint64_t num_chunks = (items + chunk - 1) / chunk;
+    const int threads = std::max(1, int(std::thread::hardware_concurrency()));
+    const int t = int(std::min<uint64_t>(threads, num_chunks));
+    std::atomic<uint64_t> next{0};
+    std::vector<std::jthread> pool;
+    for (int i = 0; i < t; i++) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const uint64_t c = next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= num_chunks) {
+                    return;
+                }
+                fn(c * chunk, std::min(items, c * chunk + chunk));
+            }
+        });
+    }
+    pool.clear();
+}
+
+
+// writes a precomputation file through a temp file + rename, so a failed
+// or interrupted write can never leave a partial file behind (a partial
+// file would be unreadable at the next start). The temp file sits in the
+// same directory, so the rename stays on one filesystem.
+template<typename WriteFn>
+inline void SaveFileAtomic(const std::string& tag, const std::string& path, WriteFn&& write_fn) {
+    const std::string tmp_path = path + ".tmp";
+    bool ok = false;
+    if (std::FILE* write_file = std::fopen(tmp_path.c_str(), "wb")) {
+        ok = write_fn(write_file);
+        if (std::fclose(write_file) != 0) {
+            ok = false;  // the buffered data is only flushed on close
+        }
+    }
+    if (ok && std::rename(tmp_path.c_str(), path.c_str()) == 0) {
+        return;
+    }
+    std::remove(tmp_path.c_str());
+    LOG_ERROR(tag, "not able to save precomputation to file", path);
+}
+
+
 // if there is no file storing the precomputation run the precomputation
 template<typename T, typename Generator>
 void LoadOrGenerate(const std::string& step_tag, Generator&& generate_func,
@@ -151,37 +204,29 @@ void LoadOrGenerate(const std::string& step_tag, Generator&& generate_func,
     if (std::FILE* read_file = std::fopen(path.c_str(), "rb")) {
         // read content of file
         target.resize(expected_size);
-        if (std::fread(target.data(), sizeof(T), expected_size, read_file) == expected_size) {
+        const bool ok = std::fread(target.data(), sizeof(T), expected_size, read_file) == expected_size;
+        std::fclose(read_file);
+        if (ok) {
             LOG_ALL(step_tag, "read from file");
             LOG_MEMORY();
+            return;
         }
-        else {
-            LOG_CRITICAL(step_tag, "was not able to read file", path);
-        }
-        std::fclose(read_file);
+        // a truncated file (e.g. the remains of a failed write) regenerates
+        // instead of bricking the start
+        LOG_WARNING(step_tag, "was not able to read file", path, "- regenerating");
     }
-    // opening of the file failed
-    else {
-        // do the precomputation
-        LOG_ALL(step_tag, "precompute ...");
-        generate_func();
-        LOG_MEMORY();
+    // no file (or an unreadable one): do the precomputation
+    LOG_ALL(step_tag, "precompute ...");
+    generate_func();
+    LOG_MEMORY();
 
-        if (target.size() != expected_size) {
-            LOG_CRITICAL(step_tag, "Wrong precomputation size:", target.size(), "/", expected_size);
-        }
-
-        // save to file
-        if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
-            if (std::fwrite(target.data(), sizeof(T), expected_size, write_file) != expected_size) {
-                LOG_ERROR(step_tag, "failed to write full file");
-            }
-            std::fclose(write_file);
-        }
-        else {
-            LOG_ERROR(step_tag, "not able to save precomputation to file");
-        }
+    if (target.size() != expected_size) {
+        LOG_CRITICAL(step_tag, "Wrong precomputation size:", target.size(), "/", expected_size);
     }
+
+    SaveFileAtomic(step_tag, path, [&](std::FILE* write_file) {
+        return std::fwrite(target.data(), sizeof(T), expected_size, write_file) == expected_size;
+    });
 }
 
 
@@ -198,10 +243,12 @@ bool TryLoadAll(const std::string& tag,
 
     if (std::FILE* read_file = std::fopen(path.c_str(), "rb")) {
         target.resize(expected_size);
-        bool read_correctly = std::fread(target.data(), sizeof(T), expected_size, read_file) == expected_size;
+        const bool read_correctly = std::fread(target.data(), sizeof(T), expected_size, read_file) == expected_size;
         std::fclose(read_file);
         if (!read_correctly) {
-            LOG_CRITICAL(tag, "failed to read", path); return false;
+            // a truncated file regenerates everything, like a missing one
+            LOG_WARNING(tag, "was not able to read file", path, "- regenerating");
+            return false;
         }
     } else {
         LOG_ALL(tag, file_name, "not found");
@@ -225,14 +272,9 @@ void SaveAll(const std::string& tag,
     }
 
     const std::string path = GetFilePath(file_name);
-    if (std::FILE* write_file = std::fopen(path.c_str(), "wb")) {
-        if (std::fwrite(target.data(), sizeof(T), expected_size, write_file) != expected_size) {
-            LOG_ERROR(tag, "failed to write full file for", file_name);
-        }
-        std::fclose(write_file);
-    } else {
-        LOG_ERROR(tag, "not able to save precomputation to file for", file_name);
-    }
+    SaveFileAtomic(tag, path, [&](std::FILE* write_file) {
+        return std::fwrite(target.data(), sizeof(T), expected_size, write_file) == expected_size;
+    });
 
     SaveAll(tag, std::forward<Rest>(rest)...);
 }
