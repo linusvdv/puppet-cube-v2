@@ -778,12 +778,16 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
     }
 
     // ==================== the final cross check ====================
-    // full popcount vs the incremental counters: per device the kernel's
-    // first-set counting must equal the popcount of its own bitmap, and
-    // the merged bitmap's popcount must equal the last reported distinct.
-    // The counters are read fresh - the dump kernel also sets bits (its
-    // walks are a subset of the run's, so this stays consistent).
-    for (int g = 0; g < num_devices; g++) {
+    // full popcount vs the incremental counters, on fresh counter reads
+    // (the dump kernel also sets bits - its walks are a subset of the
+    // run's). Devices >= 1 still own their bitmaps (the merge only ever
+    // ORs INTO device 0), so their popcount must equal their own
+    // incremental counter. Device 0's bitmap is the merged union once any
+    // multi-gpu checkpoint has run (k > 0): then its popcount must equal
+    // the merged distinct accounting; with a single gpu (or a dump-only
+    // run, k == 0) it is still device 0's own and is checked against its
+    // own counter.
+    for (int g = num_devices == 1 ? 0 : 1; g < num_devices; g++) {
         CUDA_CHECK(cudaSetDevice(devices[size_t(g)].device));
         DeviceCounters part{};
         CUDA_CHECK(cudaMemcpy(&part, devices[size_t(g)].buf.counters,
@@ -798,14 +802,19 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
     }
 
     uint64_t final_distinct = 0;
-    if (num_devices == 1) {
-        final_distinct = uint64_t(devices[0].counters.distinct);
-    } else {
-        final_distinct = global_distinct;
+    {
+        CUDA_CHECK(cudaSetDevice(devices[0].device));
+        DeviceCounters primary{};
+        CUDA_CHECK(cudaMemcpy(&primary, devices[0].buf.counters,
+                              sizeof(DeviceCounters), cudaMemcpyDeviceToHost));
+        devices[0].counters = primary;
         const uint64_t pc = PopcountBitmap(devices[0]);
+        const bool merged = num_devices > 1 && config.k > 0;
+        final_distinct = merged ? global_distinct : uint64_t(primary.distinct);
         if (pc != final_distinct) {
-            LOG_CRITICAL("merged bitmap popcount", pc,
-                         "!= the checkpoint distinct", final_distinct);
+            LOG_CRITICAL("device 0: bitmap popcount", pc, "!=",
+                         merged ? "the merged distinct" : "the incremental counter",
+                         final_distinct);
         }
     }
     LOG_ALL("run: done -", config.k, "walks,",
