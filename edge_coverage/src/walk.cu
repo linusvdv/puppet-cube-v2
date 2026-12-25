@@ -546,32 +546,45 @@ void LaunchRange(DeviceContext& ctx, uint64_t k0, uint64_t k1) {
 }
 
 
-// ORs the bitmaps of devices 1..n-1 into device 0 (chunkwise, staged
-// through the primary's scratch buffer - cudaMemcpyPeer routes over p2p
-// when available, through the host otherwise) and returns the number of
-// newly covered bits
-uint64_t MergeBitmaps(std::vector<DeviceContext>& devices) {
-    DeviceContext& primary = devices[0];
+// ORs the primary bitmap with a source bitmap (on src_device, possibly
+// the primary itself), chunkwise through the primary's scratch buffer
+// (cudaMemcpyPeer routes over p2p when available, through the host
+// otherwise), counting the newly covered bits. THE DESTINATION OFFSET
+// MATTERS: every chunk must OR into its own offset of the primary bitmap
+// (a missing offset folds the whole source into the first chunk and
+// corrupts the merged distinct).
+uint64_t ChunkedOrIntoPrimary(DeviceContext& primary, int src_device,
+                              const unsigned long long* src) {
     CUDA_CHECK(cudaSetDevice(primary.device));
     CUDA_CHECK(cudaMemset(primary.buf.scalar, 0, sizeof(unsigned long long)));
     const int merge_blocks =
         std::max(1, int(kMergeChunk / 8 / kBlockDim / 32));
-    for (size_t g = 1; g < devices.size(); g++) {
-        for (size_t off = 0; off < primary.bitmap_bytes; off += kMergeChunk) {
-            const size_t now = std::min(kMergeChunk, primary.bitmap_bytes - off);
-            CUDA_CHECK(cudaMemcpyPeer(primary.buf.scratch, primary.device,
-                                      reinterpret_cast<uint8_t*>(devices[g].buf.bitmap) + off,
-                                      devices[g].device, now));
-            OrCountKernel<<<merge_blocks, kBlockDim>>>(
-                primary.buf.bitmap, primary.buf.scratch, now / 8,
-                primary.buf.scalar);
-            CUDA_CHECK(cudaGetLastError());
-        }
+    for (size_t off = 0; off < primary.bitmap_bytes; off += kMergeChunk) {
+        const size_t now = std::min(kMergeChunk, primary.bitmap_bytes - off);
+        CUDA_CHECK(cudaMemcpyPeer(primary.buf.scratch, primary.device,
+                                  reinterpret_cast<const uint8_t*>(src) + off,
+                                  src_device, now));
+        OrCountKernel<<<merge_blocks, kBlockDim>>>(
+            primary.buf.bitmap + off / 8, primary.buf.scratch, now / 8,
+            primary.buf.scalar);
+        CUDA_CHECK(cudaGetLastError());
     }
     unsigned long long flips = 0;
     CUDA_CHECK(cudaMemcpy(&flips, primary.buf.scalar, sizeof(flips),
                           cudaMemcpyDeviceToHost));
     return uint64_t(flips);
+}
+
+
+// ORs the bitmaps of devices 1..n-1 into device 0 and returns the number
+// of newly covered bits
+uint64_t MergeBitmaps(std::vector<DeviceContext>& devices) {
+    uint64_t flips_total = 0;
+    for (size_t g = 1; g < devices.size(); g++) {
+        flips_total += ChunkedOrIntoPrimary(devices[0], devices[g].device,
+                                            devices[g].buf.bitmap);
+    }
+    return flips_total;
 }
 
 
@@ -816,6 +829,18 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
                          merged ? "the merged distinct" : "the incremental counter",
                          final_distinct);
         }
+        // the merge self test: the chunked OR path applied to device 0's
+        // own bitmap must be a no-op - this exercises the exact
+        // memcpyPeer + offset plumbing on every machine and would have
+        // caught the missing destination offset bug on a single gpu too
+        const uint64_t self_flips =
+            ChunkedOrIntoPrimary(devices[0], devices[0].device, devices[0].buf.bitmap);
+        if (self_flips != 0) {
+            LOG_CRITICAL("merge self test: the chunked OR path set", self_flips,
+                         "new bits on a self merge - it must be a no-op (a "
+                         "destination offset is wrong)");
+        }
+        LOG_ALL("run: merge self test passed (0 flips)");
     }
     LOG_ALL("run: done -", config.k, "walks,",
             uint64_t(totals.hits), "hits,", final_distinct, "distinct bits,",

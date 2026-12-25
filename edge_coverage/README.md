@@ -122,6 +122,14 @@ against the last reported distinct.
 
 - Near-linear speedup expected (~3.7-4x on 4 gpus; the merge costs ~1-2 s
   per checkpoint through the host, less with p2p).
+- **Merge correctness is guarded**: every run ends with a merge self test
+  (the chunked OR path applied to device 0's own bitmap must flip 0 bits)
+  plus per-device popcount vs counter checks. A wrong destination offset
+  in the merge once silently inflated the multi-gpu `distinct` (hits and
+  region were always correct) - caught by diffing checkpoint values
+  against a single-gpu run, which is the recommended smoke test:
+  `--k 200000000 --devices 1` vs `--devices 4` must give IDENTICAL
+  hits/distinct/region at every checkpoint.
 - With multiple gpus raise `--checkpoint_base` (e.g. 1e9) - the early
   doubling checkpoints are otherwise merge-dominated.
 - Per gpu memory: ~2.2 GiB tables + the bitmap (7.14 GiB at region 1/8) +
