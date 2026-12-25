@@ -6,10 +6,19 @@
 
 namespace edgecov {
 
-// 0 = rows16 (u16 cumulative rows), 1 = rows32 (fp32), 2 = naive (C + dist)
+// 0 = rows16 (u16 cumulative rows), 1 = rows32 (fp32), 2 = naive (C +
+// dist), 3 = fused (rows16 repackaged with the successor transition per
+// rotation: one row read per move serves sampling, successor AND slack
+// update - generated on device at startup, bit-identical walks to rows16),
+// 4 = alias (Walker alias sampling: ONE 4-byte entry per rotation
+// {threshold u16, alias u8} + a per-combo transition table - no scan at
+// all, the trans load of the drawn column issues in parallel with the
+// entry load; distribution-exact to ~1e-5, NOT walk-identical to rows16)
 constexpr int kModeRows16 = 0;
 constexpr int kModeRows32 = 1;
 constexpr int kModeNaive = 2;
+constexpr int kModeFused = 3;
+constexpr int kModeAlias = 4;
 
 // one dumped walk record (binary layout, 72 bytes) - the checker replays
 // these move lists through the solver
@@ -32,7 +41,11 @@ struct RunConfig {
     int s_max = 4;
     int walk_len = 31;
     int region_div = 8;
-    int mode = kModeRows16;
+    int mode = kModeAlias;
+    int interleave = 4;  // walks per thread (1 | 2 | 4 | 8) - overlaps the
+                         // per-walk load chains of independent walks
+    bool early_marks = true;  // mark edge states when a walk passes X
+                              // before the final move (free witnesses)
     bool permute_index = false;
     uint64_t checkpoint_base = 1000000;
     int num_devices = 0;  // 0 = all gpus; the walk indices split contiguously

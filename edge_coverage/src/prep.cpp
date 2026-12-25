@@ -125,6 +125,49 @@ void BuildLevels(const std::vector<uint8_t>& dist,
 }  // namespace
 
 
+void BuildRenumbering(Prep& prep) {
+    const double t0 = NowSec();
+    const uint32_t n = corner::kNumSlots * corner::kNumSym;
+    const int walk_len = prep.dist_solved + prep.s_max;
+
+    // dist0[v] = distance(solved, v): a BFS from the solved combo (slot 0,
+    // sym 0). Reuses the X-BFS shape; the graph is undirected.
+    BfsResult bfs0;
+    BfsDist(bfs0, 0, 0);
+    if (bfs0.visited != corner::kExpectedReachable) {
+        LOG_CRITICAL("BFS from solved visited", bfs0.visited, "states, expected",
+                     uint64_t(corner::kExpectedReachable));
+    }
+
+    // usable: dist(solved,v) + dist(v,X) + s <= walk_len for some s in
+    // [0, s_max] - s = 0 is the loosest, so the combo filter is
+    // dist(solved,v) + dist(v,X) <= walk_len. A walk at (v, s) has made
+    // walk_len - dist[v] - s moves, which must be >= dist(solved, v) -
+    // and the successor argument (one move changes dist(solved,.) by at
+    // most 1) keeps every reachable successor inside the set, so the
+    // walk can never leave it.
+    prep.new_of_old.assign(n, kNotUsable);
+    prep.old_of_new.clear();
+    prep.old_of_new.reserve(n / 64);
+    for (uint32_t v = 0; v < n; v++) {
+        const uint8_t d0 = bfs0.dist[v];
+        const uint8_t dx = prep.dist[v];
+        if (d0 == 0xFF || dx == 0xFF ||
+            int(d0) + int(dx) > walk_len) {
+            continue;  // not usable at any slack
+        }
+        prep.new_of_old[v] = uint32_t(prep.old_of_new.size());
+        prep.old_of_new.push_back(v);
+    }
+    prep.num_usable = uint32_t(prep.old_of_new.size());
+    LOG_ALL("prep: renumbering built in", NowSec() - t0, "s -",
+            prep.num_usable, "usable combos of", n, "-",
+            uint64_t(prep.num_usable) * (prep.s_max + 1) * 72 / (1024 * 1024),
+            "MiB alias rows (was",
+            uint64_t(n) * (prep.s_max + 1) * 72 / (1024 * 1024), "MiB)");
+}
+
+
 void BuildEm() {
     const piece_geometry::EdgeSymmetryData ed = piece_geometry::BuildEdgeSymmetryData();
     for (int rot = 0; rot < kNumRot; rot++) {
@@ -238,6 +281,8 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
 
     const double t_dp = NowSec();
     double c_max = 0;
+    std::atomic<uint64_t> zr_moves{0};
+    std::atomic<uint64_t> zr_max_frac{0};
     for (int s = 0; s <= config.s_max; s++) {
         double* cs = prep.c.data() + size_t(s) * n;
         for (int d = 0; d <= prep.max_level; d++) {
@@ -282,12 +327,31 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
                             (size_t(v) * size_t(config.s_max + 1) + size_t(s)) * 18;
                         double acc = 0;
                         if (config.row_bits == 16) {
+                            uint32_t q_prev = 0;
                             for (int m = 0; m < 18; m++) {
                                 acc += w[m];
                                 const uint32_t q = uint32_t(
                                     std::lround(acc * 65535.0 / total));
                                 prep.rows16[base + m] =
                                     uint16_t(std::min(q, 65535u));
+                                // moves whose true weight is positive but
+                                // rounds to a zero u16 step are never
+                                // sampled: count them (atomically - this
+                                // loop is parallel) and track the worst
+                                // per-row relative loss
+                                if (w[m] > 0 && q == q_prev) {
+                                    zr_moves.fetch_add(1, std::memory_order_relaxed);
+                                    const uint64_t frac = uint64_t(
+                                        (w[m] / total) * 1e12);
+                                    uint64_t expect = zr_max_frac.load(
+                                        std::memory_order_relaxed);
+                                    while (frac > expect &&
+                                           !zr_max_frac.compare_exchange_weak(
+                                               expect, frac,
+                                               std::memory_order_relaxed)) {
+                                    }
+                                }
+                                q_prev = q;
                             }
                             prep.rows16[base + 17] = 65535;
                         } else {
@@ -374,6 +438,17 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
         prep.c.clear();
         prep.c.shrink_to_fit();
     }
+    if (config.build_rows && config.row_bits == 16) {
+        // the u16 quantization report: moves with positive true weight but
+        // a zero u16 step are never sampled (an unsampleable-path floor);
+        // zr_max_frac is the worst per-row relative loss (x 1e-12)
+        prep.zero_rounded_moves = uint32_t(zr_moves.load());
+        prep.zero_rounded_mass =
+            double(zr_max_frac.load()) * 1e-12;
+        LOG_ALL("prep: zero-rounded moves:", prep.zero_rounded_moves,
+                "- worst per-row relative loss:", prep.zero_rounded_mass);
+    }
+    BuildRenumbering(prep);
     LOG_ALL("prep: done in", NowSec() - t0, "s");
 }
 
@@ -484,6 +559,11 @@ bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path
         ok = true;
     } while (false);
     std::fclose(file);
+    if (ok) {
+        // the renumbering is derived data (a BFS from solved + the dist
+        // filter) - never cached, always rebuilt on load
+        BuildRenumbering(prep);
+    }
     return ok;
 }
 

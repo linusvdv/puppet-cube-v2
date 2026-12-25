@@ -85,4 +85,61 @@ struct WalkRng {
     }
 };
 
+// the inverse of EncodeEdges: idx -> e[piece] = 2*slot + marker, given the
+// corner permutation parity of X. The encode dropped the parity via r>>1:
+// the last real Lehmer digit d_10 is r's low bit, so the rank pairs
+// {2q, 2q+1} differ ONLY in d_10 - their digit sums (the permutation
+// parity) differ by exactly 1, i.e. the pairs always mix parities (which
+// is what makes r>>1 injective on a fixed parity class). Which member has
+// the parity of X is therefore computed from the digit sum of 2q.
+inline bool DecodeEdges(uint64_t idx, uint32_t parity_x, uint8_t e[12]) {
+    if (idx >= kEdgeStates) {
+        return false;
+    }
+    const uint32_t ori = uint32_t(idx & 0x7FF);
+    uint64_t r = 2 * (idx >> 11);
+    // the lehmer digits, least significant first (d_11 = r % 1 = 0);
+    // the digit sum mod 2 is the permutation parity
+    uint8_t d[12];
+    const auto lehmer_digits = [&](uint64_t rank) {
+        uint32_t sum = 0;
+        for (int i = 11; i >= 0; i--) {
+            d[i] = uint8_t(rank % uint64_t(12 - i));
+            rank /= uint64_t(12 - i);
+            sum += d[i];
+        }
+        return sum & 1;
+    };
+    if (lehmer_digits(r) != parity_x) {
+        r++;  // the pair partner differs only in d_10: opposite parity
+        lehmer_digits(r);
+    }
+    // piece i sits at the d_i-th still unused slot (ascending)
+    bool used[12] = {};
+    for (int i = 0; i < 12; i++) {
+        int need = d[i];
+        int s = 0;
+        for (;;) {
+            if (!used[s]) {
+                if (need == 0) {
+                    break;
+                }
+                need--;
+            }
+            s++;
+        }
+        used[s] = true;
+        e[i] = uint8_t(2 * s);
+    }
+    // the markers of pieces 0..10 are the orientation bits; the 12th is
+    // implied by the even marker sum
+    uint32_t parity = 0;
+    for (int i = 0; i < 11; i++) {
+        e[i] |= uint8_t((ori >> i) & 1);
+        parity ^= (ori >> i) & 1;
+    }
+    e[11] |= uint8_t(parity);
+    return true;
+}
+
 }  // namespace edgecov

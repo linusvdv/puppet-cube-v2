@@ -17,13 +17,20 @@ namespace edgecov {
 namespace {
 
 // ==================== device side ====================
-// the tiny tables live IN constant memory; the big ones are raw device
-// pointers passed through the kernel params (which sit in the constant
-// bank as well)
+// the tiny tables live IN SHARED MEMORY (copied from the constant-bank
+// uploads at block start): divergent constant-cache reads replay once per
+// unique address in a warp - the em updates alone (12 divergent byte loads
+// per move) dominated that serialization - while shared memory only pays
+// bank conflicts. The big tables are raw device pointers passed through
+// the kernel params (which sit in the constant bank as well).
 
 __constant__ uint8_t c_em[kNumRot * 24];       // [rot][2*slot + marker]
 __constant__ uint8_t c_conj_rot[6 * kNumRot];  // [sym][std rot]
 __constant__ uint8_t c_sym_change[32 * 6];     // [change][sym]
+
+constexpr int kEmBytes = kNumRot * 24;
+constexpr int kConjBytes = 6 * kNumRot;
+constexpr int kSymBytes = 32 * 6;
 
 struct DeviceCounters {
     // unsigned long long (not uint64_t): the device atomics only overload
@@ -33,6 +40,7 @@ struct DeviceCounters {
     unsigned long long bad_end;
     unsigned long long bad_parity;
     unsigned long long bad_row;
+    unsigned long long early_marks;  // in-region marks from mid-walk X visits
     unsigned long long region[8];
 };
 
@@ -42,6 +50,10 @@ struct KernelParams {
     uint64_t k1;
     uint32_t x_slot;
     uint32_t x_sym;
+    uint32_t x_new;       // X's id in the renumbered (usable) combo space
+    uint32_t solved_new;  // solved's id in the same space (the walk start)
+    uint32_t num_new;     // the number of usable combos
+    uint32_t early_marks; // 0/1: mark edge states when a walk passes X early
     uint32_t stride;        // elements per s level: c[s][combo] (naive mode)
     uint32_t s_max;
     uint32_t walk_len;
@@ -56,23 +68,36 @@ struct KernelParams {
     float* c;                // [s][combo] (naive mode)
     uint16_t* rows16;        // [(combo * (s_max+1) + s) * 18 + rot]
     float* rows32;           // the same layout
+    uint8_t* fused;          // [new_combo * (s_max+1) + s] * 108 (fused mode)
+    uint32_t* alias_rows;    // [new_combo * (s_max+1) + s] * 18 (alias mode)
+    uint32_t* trans;         // [new_combo * 18 + rot] (alias/fused modes)
+    uint32_t* new_of_old;    // [old combo] -> new id (generation only)
+    uint32_t* old_of_new;    // [new combo] -> old id (generation only)
     unsigned long long* bitmap;
     DeviceCounters* counters;
 };
 
 
+// the shared-memory tiny tables (em / conj_rot / sym_change)
+struct TinyTables {
+    const uint8_t* em;
+    const uint8_t* conj_rot;
+    const uint8_t* sym_change;
+};
+
+
 // the device twin of corner::Rotate: 3 lookups (conj_rot -> slot_move ->
 // sym_change; slot_image only for stabilizer successors, ~3%)
-__device__ inline bool DRotate(const KernelParams& p, uint32_t& slot,
-                               uint8_t& sym, uint8_t rot) {
-    rot = c_conj_rot[size_t(sym) * kNumRot + rot];
+__device__ inline bool DRotate(const KernelParams& p, const TinyTables& tt,
+                               uint32_t& slot, uint8_t& sym, uint8_t rot) {
+    rot = tt.conj_rot[size_t(sym) * kNumRot + rot];
     const uint32_t packed = p.slot_move[size_t(slot) * kNumRot + rot];
     if (packed == corner::kIllegalMove) {
         return false;
     }
     const uint32_t next = packed & corner::kSlotIdMask;
     const uint8_t sh =
-        c_sym_change[size_t((packed >> 22) & 31) * corner::kNumSym + sym];
+        tt.sym_change[size_t((packed >> 22) & 31) * corner::kNumSym + sym];
     sym = uint8_t(sh & 7);
     const uint8_t h = uint8_t(sh >> 3);
     slot = h != 0 ? p.slot_image[size_t(next) * corner::kNumSym + h] : next;
@@ -80,145 +105,33 @@ __device__ inline bool DRotate(const KernelParams& p, uint32_t& slot,
 }
 
 
-// runs one walk (a pure function of (seed, walk_idx)); records it into
-// rec when rec != nullptr (the dumps). sh_hits / sh_region are shared
-// block accumulators (null in the dump kernel).
-template <int Mode>
-__device__ void RunWalk(const KernelParams& p, uint64_t walk_idx,
-                        WalkRecord* rec, unsigned long long* sh_hits,
-                        unsigned long long* sh_region) {
-    WalkRng rng;
-    rng.Init(p.seed, walk_idx);
+// ==================== the fused row format ====================
+// per (combo, s): 18 rotations as 9 aligned 12-byte pairs
+//   [transA u32 @ +0][cumA u16 @ +4][cumB u16 @ +6][transB u32 @ +8]
+// cum = the rows16 cumulative weight of that (std) rotation, trans =
+// {combo' << 8 | dist' << 1 | legal}. One row read therefore serves the
+// sampling AND the successor AND the slack update - the whole move is a
+// single dependent DRAM round trip (the trans load after the scan hits
+// L1: its sector was fetched with the cums), instead of the
+// row -> slot_move -> dist chain of the rows16 mode.
 
-    uint32_t slot = 0;  // the solved corner state
-    uint8_t sym = 0;
-    uint32_t s = p.s_max;
-    int dist_v = int(p.dist_solved);  // dist[solved], carried in a register
-    uint8_t e[kNumEdges];
-#pragma unroll
-    for (int i = 0; i < kNumEdges; i++) {
-        e[i] = uint8_t(2 * i);  // solved: piece i at slot i, marker 0
-    }
+constexpr uint32_t kFusedRowBytes = 108;
+constexpr uint32_t kFusedIllegal = 0;  // bit 0 clear = illegal successor
 
-    for (uint32_t step = 0; step < p.walk_len; step++) {
-        const uint64_t draw = rng.Next();
-        uint8_t rot;
+__device__ inline uint32_t FusedCombo(const uint32_t trans) {
+    return trans >> 8;
+}
+__device__ inline uint32_t FusedDist(const uint32_t trans) {
+    return (trans >> 1) & 63;
+}
 
-        // table inconsistency guard: with consistent tables s stays in
-        // [0, s_max] (a move is only picked when its remaining slack is
-        // valid) - a corrupted table would underflow s and the row index
-        // below would read out of bounds, so degrade to a counted violation
-        if (int(s) < 0 || int(s) > int(p.s_max)) {
-            atomicAdd(&p.counters->bad_row, 1);
-            return;
-        }
 
-        if (Mode == kModeRows16 || Mode == kModeRows32) {
-            // sample the move from the cumulative row of (v, s): the entry
-            // index IS the standard rotation, zero-weight (illegal or
-            // overshooting) moves leave the row flat and are never picked
-            const size_t combo = size_t(slot) * 6 + sym;
-            const size_t base = (combo * (p.s_max + 1) + s) * 18;
-            int m = 17;
-            if (Mode == kModeRows16) {
-                const uint16_t* row = p.rows16 + base;
-                if (row[17] == 0) {
-                    atomicAdd(&p.counters->bad_row, 1);  // never-visited state
-                    return;
-                }
-                uint32_t r = uint32_t(draw >> 48);
-                if (r > 65534) {
-                    r = 65534;  // 1/65536 of the mass shifts to move 17
-                }
-#pragma unroll
-                for (int j = 0; j < 18; j++) {
-                    if (row[j] > r) {
-                        m = j;
-                        break;
-                    }
-                }
-            } else {
-                const float* row = p.rows32 + base;
-                if (row[17] == 0.0f) {
-                    atomicAdd(&p.counters->bad_row, 1);
-                    return;
-                }
-                const float r =
-                    float(draw >> 40) * (1.0f / 16777216.0f);  // [0, 1)
-#pragma unroll
-                for (int j = 0; j < 18; j++) {
-                    if (row[j] > r) {
-                        m = j;
-                        break;
-                    }
-                }
-            }
-            rot = uint8_t(m);
-        } else {
-            // naive: the doc's walk verbatim - the 18 weights C[u][t] from
-            // the float table, then a draw over their sum
-            float cum[18];
-            float acc = 0;
-            for (int r_i = 0; r_i < kNumRot; r_i++) {
-                float w = 0;
-                uint32_t uslot = slot;
-                uint8_t usym = sym;
-                if (DRotate(p, uslot, usym, uint8_t(r_i))) {
-                    const size_t u = size_t(uslot) * 6 + usym;
-                    const int t = int(s) - 1 - int(p.dist[u]) + dist_v;
-                    if (t >= 0 && t <= int(p.s_max)) {
-                        w = p.c[size_t(t) * p.stride + u];
-                    }
-                }
-                acc += w;
-                cum[r_i] = acc;
-            }
-            if (acc <= 0) {
-                atomicAdd(&p.counters->bad_row, 1);  // stuck: C[v][s] == 0
-                return;
-            }
-            const float r = float(draw >> 40) * (1.0f / 16777216.0f);
-            const float target = r * acc;
-            int m = 17;
-#pragma unroll
-            for (int j = 0; j < 18; j++) {
-                if (cum[j] > target) {
-                    m = j;
-                    break;
-                }
-            }
-            rot = uint8_t(m);
-        }
-
-        // the successor of the chosen rotation (never illegal: rows are
-        // flat over illegal moves, naive weights are 0 - defensive check)
-        uint32_t nslot = slot;
-        uint8_t nsym = sym;
-        if (!DRotate(p, nslot, nsym, rot)) {
-            atomicAdd(&p.counters->bad_row, 1);
-            return;
-        }
-        const size_t u = size_t(nslot) * 6 + nsym;
-        const int dist_u = int(p.dist[u]);
-        s = int(s) - 1 - dist_u + dist_v;  // never negative: w > 0 only if t >= 0
-        dist_v = dist_u;
-        slot = nslot;
-        sym = nsym;
-        if (rec != nullptr) {
-            rec->moves[step] = rot;
-        }
-        const uint8_t* emr = c_em + size_t(rot) * 24;
-#pragma unroll
-        for (int i = 0; i < kNumEdges; i++) {
-            e[i] = emr[e[i]];
-        }
-    }
-
-    // ==================== the walk end ====================
-    if (slot != p.x_slot || sym != p.x_sym || s != 0) {
-        atomicAdd(&p.counters->bad_end, 1);
-        return;
-    }
+// encodes the current edge state e and marks its bit (the shared tail of
+// the walk end and the early marks); read-first: the plain load skips the
+// atomic for already-set bits (the common case late in a run)
+__device__ inline void MarkEdges(const KernelParams& p, const uint8_t e[12],
+                                 unsigned long long* sh_hits,
+                                 unsigned long long* sh_region) {
     uint32_t parity = 0;
     const uint64_t idx = EncodeEdges(e, &parity);
     if (parity != p.parity_x) {
@@ -238,31 +151,389 @@ __device__ void RunWalk(const KernelParams& p, uint64_t walk_idx,
         }
         const uint64_t w = ridx >> 6;
         const uint64_t bit = 1ULL << (ridx & 63);
-        const uint64_t old = atomicOr(&p.bitmap[w], bit);
-        if (!(old & bit)) {
-            atomicAdd(&p.counters->distinct, 1);
+        if ((p.bitmap[w] & bit) == 0) {
+            const uint64_t old = atomicOr(&p.bitmap[w], bit);
+            if (!(old & bit)) {
+                atomicAdd(&p.counters->distinct, 1);
+            }
         }
-    }
-    if (rec != nullptr) {
-#pragma unroll
-        for (int i = 0; i < kNumEdges; i++) {
-            rec->e[i] = e[i];
-        }
-        rec->slot = slot;
-        rec->sym = sym;
-        rec->s = uint8_t(s);
-        rec->parity = uint8_t(parity);
-        rec->reserved = 0;
-        rec->reserved2 = 0;
-        rec->idx = ridx;
     }
 }
 
 
+// ==================== the walk state machine ====================
+// one walk as a resumable object: Init(seed, walk_idx) -> Step() per move
+// -> Finish() records it. Every walk is a pure function of (seed,
+// walk_idx) - the interleaved kernels only change WHICH thread runs it,
+// never the walk itself.
+//
+// State encoding: the rows/naive modes carry the ORIGINAL combo space
+// (slot, sym); the alias/fused modes carry the RENUMBERED usable-combo id
+// in `slot` (sym unused there) - their tables are built over the usable
+// subset only (~1.2% of the space), which makes them L2 resident.
+
+enum WalkOutcome : uint8_t {
+    kAlive = 0,  // stepping
+    kDead = 1,   // table inconsistency (bad_row): stop, count once
+};
+
 template <int Mode>
+struct WalkState {
+    WalkRng rng;
+    uint32_t slot;
+    uint8_t sym;
+    uint32_t s;
+    int dist_v;
+    uint8_t e[kNumEdges];
+    uint8_t outcome = kAlive;
+    WalkRecord* rec = nullptr;
+
+    __device__ void Init(const KernelParams& p, uint64_t walk_idx,
+                         WalkRecord* record) {
+        rng.Init(p.seed, walk_idx);
+        if constexpr (Mode == kModeAlias || Mode == kModeFused) {
+            slot = p.solved_new;  // the renumbered solved combo
+            sym = 0;
+        } else {
+            slot = 0;  // the solved corner state
+            sym = 0;
+        }
+        s = p.s_max;
+        dist_v = int(p.dist_solved);
+        rec = record;
+#pragma unroll
+        for (int i = 0; i < kNumEdges; i++) {
+            e[i] = uint8_t(2 * i);  // solved: piece i at slot i, marker 0
+        }
+        outcome = kAlive;
+    }
+
+    // one move; returns the new outcome
+    __device__ uint8_t Step(const KernelParams& p, const TinyTables& tt,
+                            uint32_t step) {
+        if (outcome != kAlive) {
+            return outcome;
+        }
+        const uint64_t draw = rng.Next();
+
+        // table inconsistency guard: with consistent tables s stays in
+        // [0, s_max] (a move is only picked when its remaining slack is
+        // valid) - a corrupted table would underflow s and the row index
+        // below would read out of bounds, so degrade to a counted violation
+        if (int(s) < 0 || int(s) > int(p.s_max)) {
+            atomicAdd(&p.counters->bad_row, 1);
+            outcome = kDead;
+            return outcome;
+        }
+
+        uint8_t rot;
+        if (Mode == kModeAlias) {
+            // Walker alias sampling: no scan. One 4-byte entry
+            // {threshold u16 | alias u8 | spare} per rotation; the column
+            // comes from the draw's high bits, the accept test from its
+            // low 16 bits. The successor of the drawn column issues IN
+            // PARALLEL with the entry (both addresses are known before
+            // the compare); only an alias fire needs a second, dependent
+            // load. The entry's t==0 && a==255 marks a never-visited row.
+            const uint32_t c = uint32_t(draw >> 32) % 18;
+            const uint32_t r = uint32_t(draw & 0xFFFF);
+            const uint32_t* row =
+                p.alias_rows + (size_t(slot) * (p.s_max + 1) + s) * 18;
+            const uint32_t trans_direct = p.trans[size_t(slot) * 18 + c];
+            const uint32_t entry = row[c];
+            const uint32_t t = entry & 0xFFFF;
+            const uint32_t a = (entry >> 16) & 0xFF;
+            const bool accept = r < t;
+            rot = uint8_t(accept ? c : a);
+            if (rot == 255) {
+                atomicAdd(&p.counters->bad_row, 1);  // never-visited state
+                outcome = kDead;
+                return outcome;
+            }
+            const uint32_t trans =
+                accept ? trans_direct : p.trans[size_t(slot) * 18 + rot];
+            if ((trans & 1) == 0) {
+                atomicAdd(&p.counters->bad_row, 1);  // illegal successor
+                outcome = kDead;
+                return outcome;
+            }
+            const uint32_t ncombo = FusedCombo(trans);
+            const int dist_u = int(FusedDist(trans));
+            s = int(s) - 1 - dist_u + dist_v;
+            dist_v = dist_u;
+            slot = ncombo;
+            if (rec != nullptr) {
+                rec->moves[step] = rot;
+            }
+        } else if (Mode == kModeFused) {
+            // the fused row: scan the 18 cums (all hoisted - one sector
+            // fetch serves the row), then read the chosen trans from L1
+            const uint8_t* row =
+                p.fused + (size_t(slot) * (p.s_max + 1) + s) * kFusedRowBytes;
+            uint16_t cum[18];
+#pragma unroll
+            for (int k = 0; k < 9; k++) {
+                cum[2 * k] =
+                    *reinterpret_cast<const uint16_t*>(row + 12 * k + 4);
+                cum[2 * k + 1] =
+                    *reinterpret_cast<const uint16_t*>(row + 12 * k + 6);
+            }
+            if (cum[17] == 0) {
+                atomicAdd(&p.counters->bad_row, 1);  // never-visited state
+                outcome = kDead;
+                return outcome;
+            }
+            uint32_t r = uint32_t(draw >> 48);
+            if (r > 65534) {
+                r = 65534;  // 1/65536 of the mass shifts to move 17
+            }
+            int m = 17;
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                if (cum[j] > r) {
+                    m = j;
+                    break;
+                }
+            }
+            rot = uint8_t(m);
+            const uint32_t trans = *reinterpret_cast<const uint32_t*>(
+                row + 12 * (m >> 1) + ((m & 1) ? 8 : 0));
+            if ((trans & 1) == 0) {
+                atomicAdd(&p.counters->bad_row, 1);  // illegal successor
+                outcome = kDead;
+                return outcome;
+            }
+            const uint32_t ncombo = FusedCombo(trans);
+            const int dist_u = int(FusedDist(trans));
+            s = int(s) - 1 - dist_u + dist_v;
+            dist_v = dist_u;
+            slot = ncombo;
+            if (rec != nullptr) {
+                rec->moves[step] = rot;
+            }
+        } else if (Mode == kModeRows16 || Mode == kModeRows32) {
+            // sample the move from the cumulative row of (v, s): the entry
+            // index IS the standard rotation, zero-weight (illegal or
+            // overshooting) moves leave the row flat and are never picked
+            const size_t combo = size_t(slot) * 6 + sym;
+            const size_t base = (combo * (p.s_max + 1) + s) * 18;
+            int m = 17;
+            if (Mode == kModeRows16) {
+                const uint16_t* row = p.rows16 + base;
+                if (row[17] == 0) {
+                    atomicAdd(&p.counters->bad_row, 1);  // never-visited state
+                    outcome = kDead;
+                    return outcome;
+                }
+                uint32_t r = uint32_t(draw >> 48);
+                if (r > 65534) {
+                    r = 65534;  // 1/65536 of the mass shifts to move 17
+                }
+#pragma unroll
+                for (int j = 0; j < 18; j++) {
+                    if (row[j] > r) {
+                        m = j;
+                        break;
+                    }
+                }
+            } else {
+                const float* row = p.rows32 + base;
+                if (row[17] == 0.0f) {
+                    atomicAdd(&p.counters->bad_row, 1);
+                    outcome = kDead;
+                    return outcome;
+                }
+                const float r =
+                    float(draw >> 40) * (1.0f / 16777216.0f);  // [0, 1)
+#pragma unroll
+                for (int j = 0; j < 18; j++) {
+                    if (row[j] > r) {
+                        m = j;
+                        break;
+                    }
+                }
+            }
+            rot = uint8_t(m);
+            if (!ApplyTransition(p, tt, rot)) {
+                return outcome;
+            }
+            if (rec != nullptr) {
+                rec->moves[step] = rot;
+            }
+        } else {
+            // naive: the doc's walk verbatim - the 18 weights C[u][t] from
+            // the float table, then a draw over their sum
+            float cum[18];
+            float acc = 0;
+            for (int r_i = 0; r_i < kNumRot; r_i++) {
+                float w = 0;
+                uint32_t uslot = slot;
+                uint8_t usym = sym;
+                if (DRotate(p, tt, uslot, usym, uint8_t(r_i))) {
+                    const size_t u = size_t(uslot) * 6 + usym;
+                    const int t = int(s) - 1 - int(p.dist[u]) + dist_v;
+                    if (t >= 0 && t <= int(p.s_max)) {
+                        w = p.c[size_t(t) * p.stride + u];
+                    }
+                }
+                acc += w;
+                cum[r_i] = acc;
+            }
+            if (acc <= 0) {
+                atomicAdd(&p.counters->bad_row, 1);  // stuck: C[v][s] == 0
+                outcome = kDead;
+                return outcome;
+            }
+            const float r = float(draw >> 40) * (1.0f / 16777216.0f);
+            const float target = r * acc;
+            int m = 17;
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                if (cum[j] > target) {
+                    m = j;
+                    break;
+                }
+            }
+            rot = uint8_t(m);
+            if (!ApplyTransition(p, tt, rot)) {
+                return outcome;
+            }
+            if (rec != nullptr) {
+                rec->moves[step] = rot;
+            }
+        }
+
+        // the edge updates: one em row of the chosen rotation
+        const uint8_t* emr = tt.em + size_t(rot) * 24;
+#pragma unroll
+        for (int i = 0; i < kNumEdges; i++) {
+            e[i] = emr[e[i]];
+        }
+
+        // an early pass through X (possible from move dist[X] on) already
+        // witnesses the current edge state as solvable within the walk
+        // length: mark it for free. Only the production modes, and only
+        // before the final move (the final one is Finish's job).
+        if constexpr (Mode == kModeAlias || Mode == kModeFused) {
+            if (p.early_marks != 0 && slot == p.x_new &&
+                step + 1 < p.walk_len) {
+                atomicAdd(&p.counters->early_marks, 1);
+                MarkEdges(p, e, nullptr, nullptr);
+            }
+        }
+        return outcome;
+    }
+
+    // the rows16/32/naive successor chain (the fused mode folded it into
+    // the row); returns false when the walk died
+    __device__ bool ApplyTransition(const KernelParams& p, const TinyTables& tt,
+                                    uint8_t rot) {
+        uint32_t nslot = slot;
+        uint8_t nsym = sym;
+        if (!DRotate(p, tt, nslot, nsym, rot)) {
+            atomicAdd(&p.counters->bad_row, 1);
+            outcome = kDead;
+            return false;
+        }
+        const size_t u = size_t(nslot) * 6 + nsym;
+        const int dist_u = int(p.dist[u]);
+        s = int(s) - 1 - dist_u + dist_v;
+        dist_v = dist_u;
+        slot = nslot;
+        sym = nsym;
+        return true;
+    }
+
+    // the walk end checks + the bitmap/record bookkeeping
+    __device__ void Finish(const KernelParams& p, unsigned long long* sh_hits,
+                           unsigned long long* sh_region) {
+        if (outcome == kDead) {
+            return;
+        }
+        if constexpr (Mode == kModeAlias || Mode == kModeFused) {
+            if (slot != p.x_new || s != 0) {
+                atomicAdd(&p.counters->bad_end, 1);
+                return;
+            }
+        } else {
+            if (slot != p.x_slot || sym != p.x_sym || s != 0) {
+                atomicAdd(&p.counters->bad_end, 1);
+                return;
+            }
+        }
+        uint32_t parity = 0;
+        const uint64_t idx = EncodeEdges(e, &parity);
+        if (parity != p.parity_x) {
+            atomicAdd(&p.counters->bad_parity, 1);
+            return;
+        }
+        uint64_t ridx = idx;
+        if (p.permute != 0) {
+            ridx = (idx * kIndexPermuteMul) % kEdgeStates;
+        }
+        if (sh_region != nullptr) {
+            atomicAdd(&sh_region[ridx / p.region_eighth], 1);
+        }
+        if (ridx < p.region_bits) {
+            if (sh_hits != nullptr) {
+                atomicAdd(sh_hits, 1);
+            }
+            const uint64_t w = ridx >> 6;
+            const uint64_t bit = 1ULL << (ridx & 63);
+            if ((p.bitmap[w] & bit) == 0) {
+                const uint64_t old = atomicOr(&p.bitmap[w], bit);
+                if (!(old & bit)) {
+                    atomicAdd(&p.counters->distinct, 1);
+                }
+            }
+        }
+        if (rec != nullptr) {
+#pragma unroll
+            for (int i = 0; i < kNumEdges; i++) {
+                rec->e[i] = e[i];
+            }
+            // the successful walk ends at X by construction; the renumbered
+            // modes store the human-readable X rather than their internal id
+            rec->slot = p.x_slot;
+            rec->sym = p.x_sym;
+            rec->s = uint8_t(s);
+            rec->parity = uint8_t(parity);
+            rec->reserved = 0;
+            rec->reserved2 = 0;
+            rec->idx = ridx;
+        }
+    }
+};
+
+
+// loads the tiny tables into shared memory (block start, once)
+__device__ void LoadTinyTables(uint8_t* sh_em, uint8_t* sh_conj,
+                               uint8_t* sh_sym, int tid, int blockDimX) {
+    for (int i = tid; i < kEmBytes; i += blockDimX) {
+        sh_em[i] = c_em[i];
+    }
+    for (int i = tid; i < kConjBytes; i += blockDimX) {
+        sh_conj[i] = c_conj_rot[i];
+    }
+    for (int i = tid; i < kSymBytes; i += blockDimX) {
+        sh_sym[i] = c_sym_change[i];
+    }
+}
+
+
+// the interleaved sampling kernel: every thread runs IW walks of its
+// grid-stride share SIMULTANEOUSLY, one move of each per step - the
+// walks' dependent load chains overlap, which is the whole point (the
+// kernel is memory-latency bound, not bandwidth bound). The walk index
+// mapping stays a pure function per walk, so the results are bit
+// identical to any other interleave factor or thread count.
+template <int Mode, int IW>
 __global__ void WalkKernel(KernelParams p) {
     __shared__ unsigned long long sh_hits;
     __shared__ unsigned long long sh_region[8];
+    __shared__ uint8_t sh_em[kEmBytes];
+    __shared__ uint8_t sh_conj[kConjBytes];
+    __shared__ uint8_t sh_sym[kSymBytes];
     if (threadIdx.x == 0) {
         sh_hits = 0;
 #pragma unroll
@@ -270,11 +541,34 @@ __global__ void WalkKernel(KernelParams p) {
             sh_region[i] = 0;
         }
     }
+    LoadTinyTables(sh_em, sh_conj, sh_sym, int(threadIdx.x), int(blockDim.x));
     __syncthreads();
+    const TinyTables tt{sh_em, sh_conj, sh_sym};
+
     const uint64_t count = p.k1 - p.k0;
-    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += uint64_t(gridDim.x) * blockDim.x) {
-        RunWalk<Mode>(p, p.k0 + i, nullptr, &sh_hits, sh_region);
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (uint64_t g = tid; g < count; g += stride * IW) {
+        WalkState<Mode> ws[IW];
+#pragma unroll
+        for (int w = 0; w < IW; w++) {
+            const uint64_t wi = g + uint64_t(w) * stride;
+            if (wi < count) {
+                ws[w].Init(p, p.k0 + wi, nullptr);
+            } else {
+                ws[w].outcome = kDead;  // nothing to run in this lane
+            }
+        }
+        for (uint32_t step = 0; step < p.walk_len; step++) {
+#pragma unroll
+            for (int w = 0; w < IW; w++) {
+                ws[w].Step(p, tt, step);
+            }
+        }
+#pragma unroll
+        for (int w = 0; w < IW; w++) {
+            ws[w].Finish(p, &sh_hits, sh_region);
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -287,12 +581,213 @@ __global__ void WalkKernel(KernelParams p) {
 }
 
 
+// the dump kernel (validation artifact): one walk per index, records out
 template <int Mode>
 __global__ void DumpKernel(KernelParams p, WalkRecord* out) {
+    __shared__ uint8_t sh_em[kEmBytes];
+    __shared__ uint8_t sh_conj[kConjBytes];
+    __shared__ uint8_t sh_sym[kSymBytes];
+    LoadTinyTables(sh_em, sh_conj, sh_sym, int(threadIdx.x), int(blockDim.x));
+    __syncthreads();
+    const TinyTables tt{sh_em, sh_conj, sh_sym};
     const uint64_t count = p.k1 - p.k0;
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += uint64_t(gridDim.x) * blockDim.x) {
-        RunWalk<Mode>(p, p.k0 + i, &out[i], nullptr, nullptr);
+        WalkState<Mode> ws;
+        ws.Init(p, p.k0 + i, &out[i]);
+        for (uint32_t step = 0; step < p.walk_len; step++) {
+            ws.Step(p, tt, step);
+        }
+        ws.Finish(p, nullptr, nullptr);
+    }
+}
+
+
+// ==================== the fused table generation ====================
+// one thread per USABLE combo (renumbered space): the 18 successor
+// transitions (shared by all slack rows) and the (s_max+1) rows with the
+// rows16 cums interleaved with the packed transitions. Pure repackaging:
+// the walk kernel's fused mode produces bit-identical walks to rows16 by
+// construction (the renumbering only relabels the row addresses).
+
+__global__ void GenFusedKernel(KernelParams p) {
+    __shared__ uint8_t sh_em[kEmBytes];
+    __shared__ uint8_t sh_conj[kConjBytes];
+    __shared__ uint8_t sh_sym[kSymBytes];
+    LoadTinyTables(sh_em, sh_conj, sh_sym, int(threadIdx.x), int(blockDim.x));
+    __syncthreads();
+    const TinyTables tt{sh_em, sh_conj, sh_sym};
+
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t nu = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         nu < p.num_new; nu += stride) {
+        const uint32_t old = p.old_of_new[nu];
+        const uint32_t slot = old / 6;
+        const uint8_t sym = uint8_t(old % 6);
+
+        uint32_t trans[18];
+#pragma unroll
+        for (int j = 0; j < 18; j++) {
+            uint32_t nslot = slot;
+            uint8_t nsym = sym;
+            if (!DRotate(p, tt, nslot, nsym, uint8_t(j))) {
+                trans[j] = kFusedIllegal;
+                continue;
+            }
+            const uint32_t nold = nslot * 6 + nsym;
+            const uint32_t nnew = p.new_of_old[nold];
+            if (nnew == kNotUsable) {
+                // never reachable mid-walk (the successor argument); kept
+                // illegal so an accidental pick bails loudly
+                trans[j] = kFusedIllegal;
+                continue;
+            }
+            const uint32_t ndist = p.dist[nold];
+            trans[j] = (nnew << 8) | (ndist << 1) | 1u;
+        }
+
+        for (uint32_t s = 0; s <= p.s_max; s++) {
+            const size_t rbase = (size_t(old) * (p.s_max + 1) + s) * 18;
+            uint8_t* row = p.fused + (nu * (p.s_max + 1) + s) * kFusedRowBytes;
+#pragma unroll
+            for (int k = 0; k < 9; k++) {
+                *reinterpret_cast<uint32_t*>(row + 12 * k + 0) = trans[2 * k];
+                *reinterpret_cast<uint16_t*>(row + 12 * k + 4) =
+                    p.rows16[rbase + 2 * k];
+                *reinterpret_cast<uint16_t*>(row + 12 * k + 6) =
+                    p.rows16[rbase + 2 * k + 1];
+                *reinterpret_cast<uint32_t*>(row + 12 * k + 8) =
+                    trans[2 * k + 1];
+            }
+        }
+    }
+}
+
+
+// ==================== the alias table generation ====================
+// one thread per combo: the 18 successor transitions (shared by all slack
+// rows) and the (s_max+1) Walker alias rows built from the rows16 cums.
+//
+// The alias row replaces the cumulative scan with O(1) sampling: entry
+// {t u16, a u8} per rotation - draw column c uniform, accept c iff
+// r < t_c, else the sample is a_c. The construction (integer Walker over
+// the SAME u16 weights, 16.16 fixed point heights) keeps P(rot) = w/T to
+// ~1e-5 - below the u16 quantization the rows16 mode already carries.
+// t == 0 && a == 255 marks a never-visited row (all-zero cums).
+
+__global__ void GenAliasKernel(KernelParams p) {
+    __shared__ uint8_t sh_em[kEmBytes];
+    __shared__ uint8_t sh_conj[kConjBytes];
+    __shared__ uint8_t sh_sym[kSymBytes];
+    LoadTinyTables(sh_em, sh_conj, sh_sym, int(threadIdx.x), int(blockDim.x));
+    __syncthreads();
+    const TinyTables tt{sh_em, sh_conj, sh_sym};
+
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t nu = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         nu < p.num_new; nu += stride) {
+        const uint32_t old = p.old_of_new[nu];
+        const uint32_t slot = old / 6;
+        const uint8_t sym = uint8_t(old % 6);
+
+        // the successor transitions (slack independent), in the
+        // renumbered space
+        uint32_t trans[18];
+#pragma unroll
+        for (int j = 0; j < 18; j++) {
+            uint32_t nslot = slot;
+            uint8_t nsym = sym;
+            if (!DRotate(p, tt, nslot, nsym, uint8_t(j))) {
+                trans[j] = kFusedIllegal;
+                continue;
+            }
+            const uint32_t nold = nslot * 6 + nsym;
+            const uint32_t nnew = p.new_of_old[nold];
+            if (nnew == kNotUsable) {
+                trans[j] = kFusedIllegal;
+                continue;
+            }
+            const uint32_t ndist = p.dist[nold];
+            trans[j] = (nnew << 8) | (ndist << 1) | 1u;
+        }
+#pragma unroll
+        for (int j = 0; j < 18; j++) {
+            p.trans[nu * 18 + j] = trans[j];
+        }
+
+        // the alias rows per slack
+        for (uint32_t s = 0; s <= p.s_max; s++) {
+            const size_t rbase = (size_t(old) * (p.s_max + 1) + s) * 18;
+            uint32_t w[18];
+            uint32_t total = 0;
+            uint16_t prev = 0;
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                const uint16_t cum = p.rows16[rbase + j];
+                w[j] = uint32_t(cum) - prev;
+                prev = cum;
+                total += w[j];
+            }
+            uint32_t* row = p.alias_rows + (nu * (p.s_max + 1) + s) * 18;
+            if (total == 0) {
+                // never visited: every entry bails the walk
+#pragma unroll
+                for (int j = 0; j < 18; j++) {
+                    row[j] = 255u << 16;
+                }
+                continue;
+            }
+            // heights in 16.16 fixed point, capacity 65536 per column,
+            // sum 18 * 65536 (up to rounding <= 1 per column)
+            uint32_t h[18];
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                h[j] = uint32_t((uint64_t(w[j]) * 18u * 65536u + total / 2) /
+                                total);
+            }
+            // the walker fill (Vose): each underfull column borrows its
+            // whole deficit from ONE overfull column (an overfull always
+            // has >= 65536 >= the deficit), so a single alias pointer per
+            // column suffices; an overfull that drops below capacity
+            // becomes underfull itself and is processed the same way.
+            // Defaults first (self-alias, own mass capped at 65535) - the
+            // matched underfulls then only need their alias set; the
+            // unmatched residue loses <= 18/65536 of the mass per row.
+            uint32_t t_out[18];
+            uint32_t a_out[18];
+            int small[18];
+            int large[18];
+            int ns = 0;
+            int nl = 0;
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                t_out[j] = h[j] >= 65536u ? 65535u : h[j];
+                a_out[j] = uint32_t(j);
+                if (h[j] >= 65536u) {
+                    large[nl++] = j;
+                } else {
+                    small[ns++] = j;
+                }
+            }
+            while (ns > 0 && nl > 0) {
+                const int u = small[--ns];
+                const int o = large[nl - 1];
+                // t from the CURRENT height: a donor that dropped below
+                // capacity and was re-queued owns only its post-donation
+                // mass (the stale 65535 default would double count it)
+                t_out[u] = h[u];
+                a_out[u] = uint32_t(o);
+                h[o] -= 65536u - h[u];
+                if (h[o] < 65536u) {
+                    nl--;  // o drops to underfull: process it as a consumer
+                    small[ns++] = o;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 18; j++) {
+                row[j] = (a_out[j] << 16) | t_out[j];
+            }
+        }
     }
 }
 
@@ -301,8 +796,8 @@ __global__ void DumpKernel(KernelParams p, WalkRecord* out) {
 // ORs a chunk of a source bitmap into the primary bitmap, counting the
 // bits that flip 0 -> 1 (the newly covered bits)
 __global__ void OrCountKernel(unsigned long long* dst,
-                              const unsigned long long* src, size_t words,
-                              unsigned long long* flips) {
+                               const unsigned long long* src, size_t words,
+                               unsigned long long* flips) {
     __shared__ unsigned long long sh_sum;
     if (threadIdx.x == 0) {
         sh_sum = 0;
@@ -327,7 +822,7 @@ __global__ void OrCountKernel(unsigned long long* dst,
 
 
 __global__ void PopcountKernel(const unsigned long long* bitmap, size_t words,
-                               unsigned long long* out) {
+                                unsigned long long* out) {
     __shared__ unsigned long long sh_sum;
     if (threadIdx.x == 0) {
         sh_sum = 0;
@@ -370,6 +865,11 @@ struct DeviceBuffers {
     float* c = nullptr;
     uint16_t* rows16 = nullptr;
     float* rows32 = nullptr;
+    uint8_t* fused = nullptr;
+    uint32_t* alias_rows = nullptr;
+    uint32_t* trans = nullptr;
+    uint32_t* new_of_old = nullptr;  // generation only (renumbering)
+    uint32_t* old_of_new = nullptr;  // generation only (renumbering)
     unsigned long long* bitmap = nullptr;
     DeviceCounters* counters = nullptr;
     WalkRecord* records = nullptr;      // device 0 only (the dumps)
@@ -399,6 +899,10 @@ void FillParams(KernelParams& p, const Prep& prep, const RunConfig& config,
     p.seed = config.seed;
     p.x_slot = prep.x_slot;
     p.x_sym = prep.x_sym;
+    p.x_new = prep.new_of_old[size_t(prep.x_slot) * 6 + prep.x_sym];
+    p.solved_new = prep.new_of_old[0];  // solved = (slot 0, sym 0)
+    p.num_new = prep.num_usable;
+    p.early_marks = config.early_marks ? 1u : 0u;
     p.parity_x = prep.parity_x;
     p.s_max = uint32_t(prep.s_max);
     p.walk_len = uint32_t(config.walk_len);
@@ -413,6 +917,11 @@ void FillParams(KernelParams& p, const Prep& prep, const RunConfig& config,
     p.c = buf.c;
     p.rows16 = buf.rows16;
     p.rows32 = buf.rows32;
+    p.fused = buf.fused;
+    p.alias_rows = buf.alias_rows;
+    p.trans = buf.trans;
+    p.new_of_old = buf.new_of_old;
+    p.old_of_new = buf.old_of_new;
     p.bitmap = buf.bitmap;
     p.counters = buf.counters;
 }
@@ -440,17 +949,42 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
     CUDA_CHECK(cudaMemcpyToSymbol(c_sym_change, corner::sym_change.data(),
                                   sizeof(c_sym_change)));
 
-    // the per device memory check
+    const size_t combos = size_t(corner::kNumSlots) * 6;
+    const size_t num_new = prep.num_usable;  // the renumbered usable combos
+    if (num_new == 0 || prep.new_of_old.empty() || prep.old_of_new.empty()) {
+        LOG_CRITICAL("the prep has no renumbering - rebuild the prep cache");
+    }
+    const size_t fused_bytes = num_new * (prep.s_max + 1) * kFusedRowBytes;
+    const size_t alias_bytes =
+        num_new * (prep.s_max + 1) * 18 * sizeof(uint32_t) +
+        num_new * 18 * sizeof(uint32_t);
+
+    // the per device memory check: the alias/fused modes peak while
+    // generating (rows16 + slot tables + the renumbering maps + the
+    // generated table coexist), then free the generation inputs before
+    // the bitmap is allocated - the peak is the max of the two phases
     size_t free_mem = 0;
     size_t total_mem = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_mem, &total_mem));
-    size_t need = ctx.bitmap_bytes + sizeof(DeviceCounters) + 8;
-    need += size_t(corner::kNumSlots) * kNumRot * sizeof(uint32_t);
-    need += size_t(corner::kNumSlots) * 6 * sizeof(uint32_t);
-    need += size_t(corner::kNumSlots) * 6;
+    const size_t slot_tables =
+        size_t(corner::kNumSlots) * kNumRot * sizeof(uint32_t) +
+        size_t(corner::kNumSlots) * 6 * sizeof(uint32_t) + combos;
+    const size_t renumber_maps =
+        combos * sizeof(uint32_t) + num_new * sizeof(uint32_t);
+    size_t need = ctx.bitmap_bytes + slot_tables;
     need += config.mode == kModeRows16   ? prep.rows16.size() * 2
-           : config.mode == kModeRows32  ? size_t(prep.rows32.size() * 4)
+            : config.mode == kModeRows32 ? size_t(prep.rows32.size() * 4)
                                          : size_t(prep.c_float.size() * 4);
+    if (config.mode == kModeFused) {
+        const size_t gen_peak =
+            fused_bytes + prep.rows16.size() * 2 + slot_tables + renumber_maps;
+        need = std::max(gen_peak, fused_bytes + ctx.bitmap_bytes);
+    } else if (config.mode == kModeAlias) {
+        const size_t gen_peak =
+            alias_bytes + prep.rows16.size() * 2 + slot_tables + renumber_maps;
+        need = std::max(gen_peak, alias_bytes + ctx.bitmap_bytes);
+    }
+    need += sizeof(DeviceCounters) + 8;
     if (is_primary) {
         need += kMergeChunk;
     }
@@ -461,7 +995,8 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
     if (need > free_mem) {
         LOG_CRITICAL("not enough memory on device", device, "(need",
                      need / (1024 * 1024), "MiB, free", free_mem / (1024 * 1024),
-                     "MiB) - try --region_div 16 or fewer --devices");
+                     "MiB) - try --region_div 16, --sampling rows (the leaner",
+                     "tables) or fewer --devices");
     }
 
     const size_t slot_move_count = size_t(corner::kNumSlots) * kNumRot;
@@ -474,7 +1009,7 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
     CUDA_CHECK(cudaMemcpy(ctx.buf.slot_image, corner::slot_image.data(),
                           slot_image_count * sizeof(uint32_t),
                           cudaMemcpyHostToDevice));
-    const size_t combo_count = size_t(corner::kNumSlots) * 6;
+    const size_t combo_count = combos;
     CUDA_CHECK(cudaMalloc(&ctx.buf.dist, combo_count));
     CUDA_CHECK(cudaMemcpy(ctx.buf.dist, prep.dist.data(), combo_count,
                           cudaMemcpyHostToDevice));
@@ -483,7 +1018,8 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
         CUDA_CHECK(cudaMemcpy(ctx.buf.c, prep.c_float.data(),
                               prep.c_float.size() * sizeof(float),
                               cudaMemcpyHostToDevice));
-    } else if (config.mode == kModeRows16) {
+    } else if (config.mode == kModeRows16 || config.mode == kModeFused ||
+               config.mode == kModeAlias) {
         CUDA_CHECK(cudaMalloc(&ctx.buf.rows16, prep.rows16.size() * sizeof(uint16_t)));
         CUDA_CHECK(cudaMemcpy(ctx.buf.rows16, prep.rows16.data(),
                               prep.rows16.size() * sizeof(uint16_t),
@@ -494,6 +1030,84 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
                               prep.rows32.size() * sizeof(float),
                               cudaMemcpyHostToDevice));
     }
+
+    if (config.mode == kModeFused) {
+        // generate the fused table on device, then free the generation
+        // inputs - the walk kernel needs neither rows16 nor the corner
+        // transition tables nor the renumbering maps afterwards
+        const double t0 = NowSecHost();
+        CUDA_CHECK(cudaMalloc(&ctx.buf.fused, fused_bytes));
+        CUDA_CHECK(cudaMalloc(&ctx.buf.new_of_old, combos * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(ctx.buf.new_of_old, prep.new_of_old.data(),
+                              combos * sizeof(uint32_t),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&ctx.buf.old_of_new, num_new * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(ctx.buf.old_of_new, prep.old_of_new.data(),
+                              num_new * sizeof(uint32_t),
+                              cudaMemcpyHostToDevice));
+        FillParams(ctx.params, prep, config, ctx.buf, region_bits);
+        {
+            KernelParams gen_params = ctx.params;
+            gen_params.k0 = 0;
+            gen_params.k1 = 0;
+            GenFusedKernel<<<ctx.num_blocks, kBlockDim>>>(gen_params);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(ctx.buf.rows16));
+        ctx.buf.rows16 = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.slot_move));
+        ctx.buf.slot_move = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.slot_image));
+        ctx.buf.slot_image = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.dist));
+        ctx.buf.dist = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.new_of_old));
+        ctx.buf.new_of_old = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.old_of_new));
+        ctx.buf.old_of_new = nullptr;
+        LOG_ALL("run: fused table generated on device", device, "in",
+                NowSecHost() - t0, "s (", fused_bytes / (1024 * 1024), "MiB )");
+    } else if (config.mode == kModeAlias) {
+        // generate the alias rows + the per-combo transition table on
+        // device, then free the generation inputs
+        const double t0 = NowSecHost();
+        CUDA_CHECK(cudaMalloc(&ctx.buf.alias_rows,
+                              num_new * (prep.s_max + 1) * 18 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&ctx.buf.trans, num_new * 18 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&ctx.buf.new_of_old, combos * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(ctx.buf.new_of_old, prep.new_of_old.data(),
+                              combos * sizeof(uint32_t),
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc(&ctx.buf.old_of_new, num_new * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(ctx.buf.old_of_new, prep.old_of_new.data(),
+                              num_new * sizeof(uint32_t),
+                              cudaMemcpyHostToDevice));
+        FillParams(ctx.params, prep, config, ctx.buf, region_bits);
+        {
+            KernelParams gen_params = ctx.params;
+            gen_params.k0 = 0;
+            gen_params.k1 = 0;
+            GenAliasKernel<<<ctx.num_blocks, kBlockDim>>>(gen_params);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(ctx.buf.rows16));
+        ctx.buf.rows16 = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.slot_move));
+        ctx.buf.slot_move = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.slot_image));
+        ctx.buf.slot_image = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.dist));
+        ctx.buf.dist = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.new_of_old));
+        ctx.buf.new_of_old = nullptr;
+        CUDA_CHECK(cudaFree(ctx.buf.old_of_new));
+        ctx.buf.old_of_new = nullptr;
+        LOG_ALL("run: alias tables generated on device", device, "in",
+                NowSecHost() - t0, "s (", alias_bytes / (1024 * 1024), "MiB )");
+    }
+
     CUDA_CHECK(cudaMalloc(&ctx.buf.bitmap, ctx.bitmap_bytes));
     CUDA_CHECK(cudaMemset(ctx.buf.bitmap, 0, ctx.bitmap_bytes));
     CUDA_CHECK(cudaMalloc(&ctx.buf.counters, sizeof(DeviceCounters)));
@@ -526,14 +1140,29 @@ void FreeDevice(DeviceContext& ctx, bool is_primary) {
     if (ctx.buf.rows32 != nullptr) {
         CUDA_CHECK(cudaFree(ctx.buf.rows32));
     }
+    if (ctx.buf.fused != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.fused));
+    }
+    if (ctx.buf.alias_rows != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.alias_rows));
+    }
+    if (ctx.buf.trans != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.trans));
+    }
+    if (ctx.buf.new_of_old != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.new_of_old));
+    }
+    if (ctx.buf.old_of_new != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.old_of_new));
+    }
     CUDA_CHECK(cudaFree(ctx.buf.dist));
     CUDA_CHECK(cudaFree(ctx.buf.slot_image));
     CUDA_CHECK(cudaFree(ctx.buf.slot_move));
 }
 
 
-template <int Mode>
-void LaunchRange(DeviceContext& ctx, uint64_t k0, uint64_t k1) {
+template <int Mode, int IW>
+void LaunchRangeTempl(DeviceContext& ctx, uint64_t k0, uint64_t k1) {
     if (k0 >= k1) {
         return;
     }
@@ -541,8 +1170,46 @@ void LaunchRange(DeviceContext& ctx, uint64_t k0, uint64_t k1) {
     KernelParams params = ctx.params;
     params.k0 = k0;
     params.k1 = k1;
-    WalkKernel<Mode><<<ctx.num_blocks, kBlockDim>>>(params);
+    WalkKernel<Mode, IW><<<ctx.num_blocks, kBlockDim>>>(params);
     CUDA_CHECK(cudaGetLastError());
+}
+
+
+void LaunchRange(DeviceContext& ctx, const RunConfig& config, uint64_t k0,
+                 uint64_t k1) {
+    const int iw = config.interleave;
+    const int mode = config.mode;
+    if (mode == kModeRows16) {
+        if (iw == 1) {
+            LaunchRangeTempl<kModeRows16, 1>(ctx, k0, k1);
+        } else if (iw == 2) {
+            LaunchRangeTempl<kModeRows16, 2>(ctx, k0, k1);
+        } else {
+            LaunchRangeTempl<kModeRows16, 4>(ctx, k0, k1);
+        }
+    } else if (mode == kModeRows32) {
+        LaunchRangeTempl<kModeRows32, 1>(ctx, k0, k1);
+    } else if (mode == kModeNaive) {
+        LaunchRangeTempl<kModeNaive, 1>(ctx, k0, k1);
+    } else if (mode == kModeFused) {
+        if (iw == 1) {
+            LaunchRangeTempl<kModeFused, 1>(ctx, k0, k1);
+        } else if (iw == 2) {
+            LaunchRangeTempl<kModeFused, 2>(ctx, k0, k1);
+        } else {
+            LaunchRangeTempl<kModeFused, 4>(ctx, k0, k1);
+        }
+    } else {
+        if (iw == 1) {
+            LaunchRangeTempl<kModeAlias, 1>(ctx, k0, k1);
+        } else if (iw == 2) {
+            LaunchRangeTempl<kModeAlias, 2>(ctx, k0, k1);
+        } else if (iw == 4) {
+            LaunchRangeTempl<kModeAlias, 4>(ctx, k0, k1);
+        } else {
+            LaunchRangeTempl<kModeAlias, 8>(ctx, k0, k1);
+        }
+    }
 }
 
 
@@ -554,7 +1221,7 @@ void LaunchRange(DeviceContext& ctx, uint64_t k0, uint64_t k1) {
 // (a missing offset folds the whole source into the first chunk and
 // corrupts the merged distinct).
 uint64_t ChunkedOrIntoPrimary(DeviceContext& primary, int src_device,
-                              const unsigned long long* src) {
+                               const unsigned long long* src) {
     CUDA_CHECK(cudaSetDevice(primary.device));
     CUDA_CHECK(cudaMemset(primary.buf.scalar, 0, sizeof(unsigned long long)));
     const int merge_blocks =
@@ -595,7 +1262,7 @@ uint64_t PopcountBitmap(DeviceContext& ctx) {
     const size_t words = ctx.bitmap_bytes / 8;
     // enough blocks to saturate: ~4 words per thread
     const int blocks = std::max(1, int(std::min<size_t>(words / (kBlockDim * 4),
-                                                        4 * ctx.num_blocks)));
+                                                         4 * ctx.num_blocks)));
     PopcountKernel<<<blocks, kBlockDim>>>(ctx.buf.bitmap, words, ctx.buf.scalar);
     CUDA_CHECK(cudaGetLastError());
     unsigned long long out = 0;
@@ -606,8 +1273,8 @@ uint64_t PopcountBitmap(DeviceContext& ctx) {
 
 
 template <int Mode>
-void RunDumpRange(DeviceContext& primary, const RunConfig& config,
-                  std::vector<WalkRecord>& host_out) {
+void RunDumpRangeTempl(DeviceContext& primary, const RunConfig& config,
+                       std::vector<WalkRecord>& host_out) {
     CUDA_CHECK(cudaSetDevice(primary.device));
     // failed walks never write their record - zero the buffer so the dump
     // stays deterministic and detectably wrong
@@ -626,6 +1293,22 @@ void RunDumpRange(DeviceContext& primary, const RunConfig& config,
                           cudaMemcpyDeviceToHost));
 }
 
+
+void RunDumpRange(DeviceContext& primary, const RunConfig& config,
+                  std::vector<WalkRecord>& host_out) {
+    if (config.mode == kModeRows16) {
+        RunDumpRangeTempl<kModeRows16>(primary, config, host_out);
+    } else if (config.mode == kModeRows32) {
+        RunDumpRangeTempl<kModeRows32>(primary, config, host_out);
+    } else if (config.mode == kModeNaive) {
+        RunDumpRangeTempl<kModeNaive>(primary, config, host_out);
+    } else if (config.mode == kModeFused) {
+        RunDumpRangeTempl<kModeFused>(primary, config, host_out);
+    } else {
+        RunDumpRangeTempl<kModeAlias>(primary, config, host_out);
+    }
+}
+
 }  // namespace
 
 
@@ -640,10 +1323,30 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         LOG_CRITICAL("rows16 sampling needs the rows prep table");
     }
     if (config.mode == kModeRows32 && prep.rows32.empty()) {
-        LOG_CRITICAL("rows32 sampling needs the rows prep table");
+        LOG_CRITICAL("rows32 sampling needs the rows32 prep table");
     }
     if (config.mode == kModeNaive && prep.c_float.empty()) {
         LOG_CRITICAL("naive sampling needs the float C prep table");
+    }
+    if (config.mode == kModeFused && prep.rows16.empty()) {
+        LOG_CRITICAL("fused sampling needs the rows prep table (it is "
+                     "repackaged into the fused rows on device)");
+    }
+    if (config.mode == kModeAlias && prep.rows16.empty()) {
+        LOG_CRITICAL("alias sampling needs the rows prep table (the alias "
+                     "rows are built from its cums on device)");
+    }
+    if (config.interleave != 1 && config.interleave != 2 &&
+        config.interleave != 4 && config.interleave != 8) {
+        LOG_CRITICAL("interleave must be 1, 2, 4 or 8");
+    }
+    if (config.interleave == 8 && config.mode != kModeAlias) {
+        LOG_CRITICAL("--interleave 8 is only supported for --sampling alias");
+    }
+    if (config.interleave != 1 &&
+        (config.mode == kModeRows32 || config.mode == kModeNaive)) {
+        LOG_WARNING("--interleave only affects the rows16/fused/alias modes - "
+                    "ignoring it");
     }
     if (config.permute_index &&
         std::gcd(kIndexPermuteMul, kEdgeStates) != 1) {
@@ -672,8 +1375,11 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
 
     LOG_ALL("run: k", config.k, "- seed", config.seed, "- mode",
             config.mode == kModeRows16 ? "rows16"
-            : config.mode == kModeRows32 ? "rows32" : "naive",
-            "- region 1/", config.region_div, "(",
+            : config.mode == kModeRows32 ? "rows32"
+            : config.mode == kModeNaive ? "naive"
+            : config.mode == kModeFused ? "fused" : "alias",
+            "- interleave", config.interleave, "- region 1/",
+            config.region_div, "(",
             region_bits / 8 / (1024 * 1024), "MiB bitmap) - permute_index",
             config.permute_index ? 1 : 0, "-", num_devices, "gpu(s)");
 
@@ -686,13 +1392,7 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         }
         std::vector<WalkRecord> records;
         const double t0 = NowSecHost();
-        if (config.mode == kModeRows16) {
-            RunDumpRange<kModeRows16>(devices[0], config, records);
-        } else if (config.mode == kModeRows32) {
-            RunDumpRange<kModeRows32>(devices[0], config, records);
-        } else {
-            RunDumpRange<kModeNaive>(devices[0], config, records);
-        }
+        RunDumpRange(devices[0], config, records);
         LOG_ALL("run: dumped", records.size(), "walks in", NowSecHost() - t0, "s");
         SaveFileAtomic("walk dump", config.dump_walks_path,
                        [&](std::FILE* file) {
@@ -725,13 +1425,7 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         for (int g = 0; g < num_devices; g++) {
             const uint64_t lo = prev + uint64_t(g) * chunk;
             const uint64_t hi = std::min(target, lo + chunk);
-            if (config.mode == kModeRows16) {
-                LaunchRange<kModeRows16>(devices[size_t(g)], lo, hi);
-            } else if (config.mode == kModeRows32) {
-                LaunchRange<kModeRows32>(devices[size_t(g)], lo, hi);
-            } else {
-                LaunchRange<kModeNaive>(devices[size_t(g)], lo, hi);
-            }
+            LaunchRange(devices[size_t(g)], config, lo, hi);
         }
         DeviceCounters merged{};
         for (int g = 0; g < num_devices; g++) {
@@ -745,6 +1439,7 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
             merged.bad_end += part.bad_end;
             merged.bad_parity += part.bad_parity;
             merged.bad_row += part.bad_row;
+            merged.early_marks += part.early_marks;
             for (int i = 0; i < 8; i++) {
                 merged.region[i] += part.region[i];
             }
@@ -787,7 +1482,7 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
                 "walks_per_s_segment", uint64_t(double(done - prev) / std::max(seg, 1e-9)),
                 "walks_per_s_total", uint64_t(double(done) / std::max(total, 1e-9)),
                 "bad_end", merged.bad_end, "bad_parity", merged.bad_parity,
-                "bad_row", merged.bad_row);
+                "bad_row", merged.bad_row, "early_marks", merged.early_marks);
     }
 
     // ==================== the final cross check ====================
@@ -856,16 +1551,16 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         std::vector<uint64_t> host(std::min(chunk, bytes) / 8 + 1);
         SaveFileAtomic("bitmap dump", config.dump_bitmap_path,
                        [&](std::FILE* file) {
-                           for (size_t off = 0; off < bytes; off += chunk) {
-                               const size_t now = std::min(chunk, bytes - off);
-                               CUDA_CHECK(cudaMemcpy(host.data(),
-                                                     reinterpret_cast<uint8_t*>(primary.buf.bitmap) + off,
-                                                     now, cudaMemcpyDeviceToHost));
-                               if (std::fwrite(host.data(), 1, now, file) != now) {
-                                   return false;
-                               }
-                           }
-                           return true;
+                            for (size_t off = 0; off < bytes; off += chunk) {
+                                const size_t now = std::min(chunk, bytes - off);
+                                CUDA_CHECK(cudaMemcpy(host.data(),
+                                                      reinterpret_cast<uint8_t*>(primary.buf.bitmap) + off,
+                                                      now, cudaMemcpyDeviceToHost));
+                                if (std::fwrite(host.data(), 1, now, file) != now) {
+                                    return false;
+                                }
+                            }
+                            return true;
                        });
     }
 

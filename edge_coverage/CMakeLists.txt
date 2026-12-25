@@ -65,3 +65,87 @@ if(ipo_supported)
 else()
     message(WARNING "LTO not supported: ${ipo_error}")
 endif()
+
+# ===========================================
+# edge_search: optimal solves of the unhit bitmap positions (links the
+# full solver: the same search the cli binary runs)
+# ===========================================
+
+# parallel_hashmap: search.hpp includes <parallel_hashmap/phmap.h> (nothing
+# in the core actually uses it) - reuse an already fetched copy from the
+# repo's build dirs when present, else fetch like the main build
+set(PHMAP_DIR "" CACHE PATH "parallel-hashmap source dir (empty = auto)")
+if(PHMAP_DIR STREQUAL "")
+    foreach(cand IN ITEMS
+            ${CMAKE_CURRENT_SOURCE_DIR}/../build/_deps/parallel-hashmap-src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../build_cont/_deps/parallel-hashmap-src)
+        if(EXISTS ${cand})
+            set(PHMAP_DIR ${cand})
+            break()
+        endif()
+    endforeach()
+endif()
+if(PHMAP_DIR STREQUAL "")
+    include(FetchContent)
+    FetchContent_Declare(parallel-hashmap
+        GIT_REPOSITORY https://github.com/greg7mdp/parallel-hashmap.git
+        GIT_TAG v1.3.12)
+    FetchContent_MakeAvailable(parallel-hashmap)
+    set(PHMAP_DIR ${parallel-hashmap_SOURCE_DIR})
+endif()
+
+set(SOLVER_CORE_SOURCES
+    ${SOLVER_DIR}/logger.cpp
+    ${SOLVER_DIR}/settings.cpp
+    ${SOLVER_DIR}/tablebase.cpp
+    ${SOLVER_DIR}/random_position.cpp
+    ${SOLVER_DIR}/thread_pool.cpp
+    ${SOLVER_DIR}/search.cpp
+    ${SOLVER_DIR}/leaf_search.cpp
+    ${SOLVER_DIR}/info.cpp
+    ${SOLVER_DIR}/duplicate_rotations.cpp
+    ${SOLVER_DIR}/transposition_table.cpp
+    ${SOLVER_DIR}/rotation.cpp
+    ${SOLVER_DIR}/corner.cpp
+    ${SOLVER_DIR}/joint.cpp
+    ${SOLVER_DIR}/position_input.cpp
+    src/prep.cpp
+)
+
+add_executable(edge_search
+    src/search_unhit.cpp
+    ${SOLVER_CORE_SOURCES}
+)
+
+target_compile_definitions(edge_search PRIVATE USE_CUDA)
+
+target_sources(edge_search PRIVATE
+    ${SOLVER_DIR}/corner.cu
+    ${SOLVER_DIR}/info.cu
+    ${SOLVER_DIR}/joint.cu
+    ${SOLVER_DIR}/leaf_search.cu
+    ${SOLVER_DIR}/tablebase.cu
+)
+
+target_include_directories(edge_search PRIVATE
+    src
+    ${SOLVER_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${PHMAP_DIR}
+)
+
+target_link_libraries(edge_search PRIVATE Threads::Threads)
+
+target_compile_options(edge_search PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -g>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Wall -Wextra --expt-extended-lambda -diag-suppress 68 -lineinfo>
+)
+
+# the search wants lto (host + device, like the main build)
+check_ipo_supported(RESULT ipo_supported_search OUTPUT ipo_error_search LANGUAGES CXX CUDA)
+if(ipo_supported_search)
+    set_property(TARGET edge_search PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    message(STATUS "LTO enabled for edge_search (CXX+CUDA)")
+else()
+    message(WARNING "LTO not supported for edge_search: ${ipo_error_search}")
+endif()

@@ -38,7 +38,22 @@ struct Prep {
     int max_level = -1;        // the eccentricity of X (diagnostic)
     uint8_t parity_x = 0;      // the corner permutation parity of X (== edge parity)
     std::vector<uint8_t> descent;  // one solved -> X path (dist_solved moves)
+
+    // the usable-state renumbering (NOT cached - recomputed from dist after a
+    // cache load, ~1 s): a walk of walk_len = dist_solved + s_max moves can
+    // only ever visit (v, s) rows with dist(solved,v) + dist(v,X) + s <=
+    // walk_len. Those combos get contiguous new ids [0, num_usable); the
+    // alias/fused tables are indexed in the new space (about 300x smaller).
+    // new_of_old[old] = the new combo id, or kNotUsable.
+    std::vector<uint32_t> new_of_old;  // [old combo]
+    std::vector<uint32_t> old_of_new;  // [new combo]
+    uint32_t num_usable = 0;
+    uint32_t zero_rounded_moves = 0;   // moves with C > 0 but u16 weight 0
+    double zero_rounded_mass = 0;      // the worst per-row relative loss
 };
+
+
+constexpr uint32_t kNotUsable = 0xFFFFFFFFu;
 
 
 struct PrepConfig {
@@ -59,6 +74,11 @@ bool IsLiveCombo(uint32_t slot, uint8_t sym);
 // visited == kExpectedReachable, and C[solved][s_max] > 0 when
 // require_paths (a walk of walk_len = dist[solved] + s_max exists).
 void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths = true);
+
+// computes prep.new_of_old / old_of_new / num_usable from prep.dist (a BFS
+// from solved + the usability filter). Called at the end of BuildPrep and
+// after every cache load - the renumbering is never cached.
+void BuildRenumbering(Prep& prep);
 
 // the prep cache (keyed by the config; only the built arrays are stored).
 // LoadPrepCache returns false when there is no matching cache file.

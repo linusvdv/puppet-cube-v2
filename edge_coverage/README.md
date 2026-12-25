@@ -26,9 +26,15 @@ uniform baseline says how concentrated the 31-path mass is.
   permutation parity, which always equals the corner parity of X).
 - The lowest `1/region_div` of the index range is stored as a **bitmap**
   (1/8 default = 7.14 GiB in VRAM); a sample with `idx < M` sets its bit.
+- When a walk passes X **before** the final move (possible from move 27
+  on), the current edge state is already a valid `<= 31`-move witness and
+  gets marked for free (default on, `--no_early_marks` to disable). These
+  early marks set bits but are counted separately (`early_marks`); the
+  `hits`/`region`/`distinct` Poisson diagnostics stay end-of-walk only.
 - Checkpoints (k = 1, 2, 4, ... x 10^6) print: k, hits, distinct bits,
   the uniform expectation for distinct, samples per eighth of the full
-  index range, walks/s, and the violation counters (all must stay 0).
+  index range, walks/s, the violation counters (all must stay 0) and the
+  early-mark count.
 
 For uniform edges, `hits ~ k/8` and `distinct ~ M * (1 - exp(-hits/M))`.
 Measured on the default X: the hit rate is ~0.956 and distinct runs ~2%
@@ -56,26 +62,132 @@ cmake -B build_edge -S edge_coverage && cmake --build build_edge -j
 ```
 
 Options (see `-h`): `--k --seed --x_slot --x_sym --walk_len --s_max
---region_div --sampling rows|naive --row_bits 16|32 --permute_index
+--region_div --sampling alias|fused|rows|naive --interleave 1|2|4|8
+--row_bits 16|32 --no_early_marks --permute_index
 --checkpoint_base --dump_walks <n> <file> --dump_bitmap <file>
 --dump_descent <file> --prep_cache <file|none> --root_path -l`.
 
-## The two sampling modes
+## The four sampling modes
 
-- **rows** (default): the per-(corner state, slack) cumulative move weights
-  precomputed as u16 rows (`(combo*(s_max+1)+s)*18` entries, standard
-  rotation order = the entry index, quantized to the row total; fp32 via
-  `--row_bits 32`). ~2 random reads per move -> measured **~1.5*10^8
-  walks/s** on an RTX 4070. The quantization skews individual path
-  probabilities by <10^-4 relative.
+The alias and fused modes run in the **renumbered usable-combo space**:
+a 31-move walk can only ever visit corner states with
+`dist(solved,v) + dist(v,X) <= 31` — 137,536 of the 11.5M combos
+(1.2%), 198,193 of the 57.7M (combo, slack) rows (0.34%). Their tables
+are built over contiguous new ids and are therefore **~56 MiB total
+instead of ~5 GiB — L2-resident** (the live subset is ~23 MiB, under
+the 4070's 32 MB L2). The renumbering is pure relabeling: checkpoint
+counts are bit-identical to the pre-renumbering binaries (validated
+over 4e9 walks in both modes).
+
+- **alias** (default): Walker alias sampling - the rows16 weights
+  repackaged on device at startup (~0.016 s) into ONE 4-byte entry per
+  rotation `{threshold u16 | alias u8}` (plus a per-combo successor
+  table `[combo][rot] -> {combo', dist', legal}`, 9 MiB). A move is:
+  draw column c from the draw's high bits, load the entry AND the
+  successor of column c IN PARALLEL (both addresses known before the
+  compare), accept c iff the draw's low 16 bits < threshold, else use
+  the alias. **No scan, no cumulative chain** - the old modes' per-move
+  serial load->compare->branch scan over 18 cums (which also touched
+  new cache sectors as it deepened) is gone. Tables: 56 MiB total.
+  Measured **~1.5*10^9 walks/s** on an RTX 4070 = **9.9x** the original
+  rows16 rate. The distribution is exact to ~1e-5 (the integer Vose
+  construction over the same u16 weights - BELOW the u16 quantization
+  rows16 already carries), but walks are NOT bit-identical to the old
+  modes (different selection rule, same distribution - validated by
+  the self test's exact enumeration and 4e9-walk statistical
+  equivalence runs vs fused at seeds 0 and 7: all buckets within
+  1.6 sigma).
+- **fused**: the rows16 rows repackaged into 108-byte rows interleaving
+  each rotation's cumulative weight with its packed successor - one row
+  read per move serves sampling AND successor AND slack update
+  (~5.6*10^8 walks/s). The bit-identical fast mode: same cums, same
+  rng, same selection rule as rows - use it to reproduce old runs
+  exactly.
+- **rows**: the per-(corner state, slack) cumulative u16 rows + the
+  corner transition tables (~3.1*10^8 walks/s, interleave 4). The
+  raw-combo-space fallback (its tables are NOT renumbered - it needs
+  the full 1.93 GiB rows16 + 176 MiB corner tables on device). fp32
+  rows via `--row_bits 32`.
 - **naive**: the doc's walk verbatim (C float + dist + 18 weight lookups
-  per move). ~4x slower, kept as the independent cross-check. On the same
-  seed both modes produce identical walks except for ~0.15% of moves
-  (quantization flips) - and the same counters within 0.1%.
+  per move). ~23x slower than alias, kept as the independent
+  cross-check.
 
-Device memory (region 1/8, rows16): 7.14 GiB bitmap + 1.93 GiB rows + 0.18
-GiB corner tables ~ 9.3 GiB. Host prep (BFS + DP + rows, ~3 s, cached in
-`cache/` keyed by X/s_max/mode): ~2.5 GB.
+`--interleave <1|2|4|8>` (default 4, 8 only with alias): walks processed
+simultaneously per thread. Every walk stays a pure function of (seed,
+walk index) - the interleave only changes which thread runs it, so the
+counters are bit-identical at any setting. It overlaps the per-walk
+dependent load chains, which matters because the kernel is
+memory-LATENCY bound. alias wants interleave 4 (~100 registers -> 2
+blocks/SM = 16 warps x 4 chains); fused wants 4 as well (its interleave
+2 hits a pathological spot and is ~3.5x slower); alias interleave 8 (172
+registers -> 8 warps) is slightly worse than 4.
+
+Device memory (region 1/8, alias): 7.14 GiB bitmap + 56 MiB tables
+(+ ~2.2 GiB transient during the on-device generation, freed before
+the bitmap is allocated) ~ 7.2 GiB steady - **fits a 12 GB card at
+region 1/8** and an 80 GB A100 even at region 1 (the full 57 GiB
+bitmap). Host prep (BFS + DP + rows + the renumbering BFS, ~3 s, the
+tables cached in `cache/` keyed by X/s_max/mode; the renumbering is
+NOT cached - a 0.24 s BFS rebuilt on every load): ~2.5 GB.
+
+## Performance (the Dec 2026 rewrite)
+
+The original kernel ran at ~1.5*10^8 walks/s on a 4070 and ~2*10^8 per
+A100 - at the SAME moves/clk/SM on both despite the A100's 4x bandwidth,
+i.e. latency/issue bound, not bandwidth bound. Five fixes:
+
+1. **The tiny tables moved from constant to shared memory.** The 12
+   per-move em updates read `c_em[e[i]]` with per-thread divergent
+   addresses - constant-cache reads replay once per unique address in a
+   warp, and that serialization was THE per-SM bottleneck (1.55x alone on
+   the 4070). A 732-byte shared copy at block start removes it entirely.
+2. **Walk interleaving** (`--interleave`, default 4): each thread runs 4
+   walks of its grid-stride share step-locked, so their dependent load
+   chains overlap - the memory system sees 4 outstanding reads per warp
+   instead of 1.
+3. **The fused rows**: the successor transition and its distance folded
+   into the sampling row - one row read per move instead of
+   row -> conj -> slot_move -> sym_change -> dist. 3.6x total. BUT the
+   SASS showed the 18-cum scan is a SERIAL load->compare->branch chain
+   with early exit that touches new cache sectors as it deepens - the
+   scan, not the memory round trip, remained the per-move cost.
+4. **The alias mode**: Walker alias sampling replaces the whole scan
+   with one 4-byte entry read + one compare; the successor of the drawn
+   column loads in PARALLEL with the entry (both addresses known before
+   the compare). 6.4x total.
+5. **The usable-state renumbering**: a 31-move walk can only visit
+   corner states with `dist(solved,v) + dist(v,X) <= 31` - 137,536 of
+   the 11.5M combos. The alias/fused tables are indexed by contiguous
+   new ids over that subset: 56 MiB instead of 4.75 GiB, and the LIVE
+   subset (~23 MiB) fits the 4070's L2 - the DRAM latency story is
+   simply gone. 9.9x total. The renumbering is pure relabeling:
+   bit-identical checkpoint counts (validated over 4e9 walks in both
+   alias and fused mode).
+
+Measured (RTX 4070, region 1/16, steady-state segment rate):
+
+| configuration                       | walks/s       | vs old |
+|-------------------------------------|---------------|--------|
+| old binary (rows16, constant em)    | 1.49 * 10^8   | 1.0x   |
+| rows16 + shared tables              | 2.30 * 10^8   | 1.55x  |
+| rows16 + interleave 4               | 3.46 * 10^8   | 2.3x   |
+| fused + interleave 4                | 5.3 * 10^8    | 3.6x   |
+| alias + interleave 4                | 9.5 * 10^8    | 6.4x   |
+| **+ renumbered tables (default)**   | **1.47 * 10^9** | **9.9x** |
+
+The alias kernel's per-move critical path is a single L2-resident load
+pair; the 4070 runs it at ~0.36 moves/clk/SM. The A100 has 2.3x the
+SMs at ~half the clock, 4x the bandwidth and a 40 MB L2 that also
+swallows the live table set - expect roughly 1.8-3*10^9 walks/s per
+A100. Confirm with a 1e10-walk A/B (`--k 10000000000`, alias vs fused)
+before a big job; the counts differ (alias is not walk-identical) but
+the region buckets should agree within ~2 sigma.
+
+The alias construction detail that matters: the integer Vose fill must
+set the acceptance threshold from the CURRENT height when an overfull
+donor drops below capacity and is re-queued as a consumer (a stale
+threshold double counts its window - the self test catches this at 33
+sigma, which is exactly what it is for).
 
 ## Determinism
 
@@ -96,7 +208,8 @@ index structure (piece 0's slot dominates the leading Lehmer digits).
 3. **em vs. the solver**: `tools/check_vs_solver.py` replays dumped walks
    through `puppetpy.state_after_moves` and compares the corner state, the
    edges (decoded from the solver's pair cfgs), the encoded id and the
-   parity - 0 mismatches over 1000-walk dumps of both modes, and the
+   parity - 0 mismatches over 20k-walk dumps of all modes (incl. fused),
+   and the
    27-move descent path ends at X.
 4. **Small case vs. full enumeration**: `--self_test` picks X' at corner
    distance 3 with slack 2 (5-move walks), enumerates ALL 373 paths on the
@@ -104,9 +217,19 @@ index structure (piece 0's slot dominates the leading Lehmer digits).
    `C[solved][2] == #paths` exactly, then samples 2*10^6 walks through the
    same gpu code and compares the distributions bucketed by exact path
    count - all buckets within 1.6 sigma, 0 foreign states. Passes in all
-   three modes.
+   four modes (`--sampling <mode> --self_test`; the early marks are
+   forced off there - the exact gate is about end states).
 5. **Same seed -> same counts**: run twice, diff the checkpoint lines
    (the counts are identical; only wall-clock rates differ).
+6. **The renumbering is pure relabeling**: full checkpoint-line diffs
+   vs the pre-renumbering binary over 4e9 walks, seed 0, in both alias
+   and fused mode - bit-identical (the walk state's id changes, the
+   sampled walks do not).
+7. **Early marks leave the diagnostics untouched**: end-of-walk `hits`
+   bit-exact vs `--no_early_marks` at k=4e9 (the marks only add bitmap
+   bits, +49,221 distinct); the self test runs with marks off since its
+   exact gate is about end states. Prep-side: the u16 quantization
+   drops no positive weight (zero-rounded moves counted, measured 0).
 
 ## Multi-GPU
 
@@ -132,15 +255,55 @@ against the last reported distinct.
   hits/distinct/region at every checkpoint.
 - With multiple gpus raise `--checkpoint_base` (e.g. 1e9) - the early
   doubling checkpoints are otherwise merge-dominated.
-- Per gpu memory: ~2.2 GiB tables + the bitmap (7.14 GiB at region 1/8) +
-  256 MiB merge scratch on device 0. On 80 GB cards `--region_div 1`
-  (57 GiB bitmap, the whole index space - no region bias at all, no need
-  for `--permute_index`) fits; 40 GB cards can do `--region_div 2`.
+- Per gpu memory: ~56 MiB tables + the bitmap (7.14 GiB at region 1/8) +
+  ~2.2 GiB transient during generation + 256 MiB merge scratch on
+  device 0. On 80 GB cards `--region_div 1` (57 GiB bitmap, the whole
+  index space - no region bias at all, no need for `--permute_index`)
+  fits; 40 GB cards can do `--region_div 2`.
 - Default cuda archs are 80 and 89 (A100 + RTX 40); override with
   `-DCUDA_ARCH=<list>`. The rows16 mode is all-integer, so runs are
   reproducible across gpu models (same seed = same counters).
 
+## Searching the unhit positions (edge_search)
+
+`edge_search` links the full solver and optimally solves the first n
+**unhit** positions of a bitmap — the depth-32 candidates (a position with
+optimal depth >= 32 has no <= 31 move path and can only ever appear as an
+unset bit):
+
+```bash
+./build_edge/bin/edge_search --bitmap bitmap_all_once.bin --n 10000 \
+    --out results.txt -l error
+```
+
+- `--n -1` = all of them; `--skip <s>` skips the first s unhit positions
+  (resume aid; `--out` appends).
+- `--random <n>` solves a uniform RANDOM sample of n unhit positions
+  instead of the first n (deterministic reservoir sampling) - the low
+  index range is structurally special (piece 0's slot dominates the
+  leading Lehmer digits), so a depth histogram of the lowest indices
+  is not representative.
+- Solver options pass through (`--tb_depth`, `-t`, `-l`, `--use_cuda`,
+  `--root_path`); `--tt_size` defaults to 2000 MB here (the deep-marathon
+  profile - the 64 MB default can evict the solution path and OOM the
+  reconstruction).
+- Output line: `idx <n> depth <d> state <slot,sym,pairs...> moves <names>`
+  plus a depth histogram at the end. A depth >= 32 line is flagged
+  `*** NEW DEPTH RECORD ***`.
+- The decode (idx -> edge arrangement) is the exact inverse of the
+  sampler's encode and self-tests 1.1M round trips at startup. Note the
+  solved edge arrangement is NOT in the idx space when parity_x = 1 (the
+  identity permutation is even) - decode(0) is the (10 11) swap.
+- Validated end to end: solutions replay to solved through puppetpy, and
+  the solver's own replay check (run with `-l extra`) reports no failures.
+- Measured (4070, tb 7): ~2.5 positions/s; the first 50 unhit positions of
+  the 490B bitmap are depths 29 (12) and 30 (38), first unhit idx = 127.
+- 4-way parallel on a multi-gpu box: run 4 processes with
+  `CUDA_VISIBLE_DEVICES=<g> --skip <g*2500> --n 2500` each (one solver per
+  gpu; every process needs its own ~6.5 GB host tables + ~4 GiB VRAM).
+
 ## Files
+
 
 
 - `src/main.cpp` - cli, prep/cache orchestration, `--check_x`

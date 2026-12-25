@@ -141,7 +141,8 @@ int RunSelfTest(int mode, uint64_t samples) {
     prep_config.x_slot = x_slot;
     prep_config.x_sym = x_sym;
     prep_config.s_max = kSMax;
-    prep_config.build_rows = mode == kModeRows16 || mode == kModeRows32;
+    prep_config.build_rows = mode == kModeRows16 || mode == kModeRows32 ||
+                             mode == kModeFused || mode == kModeAlias;
     prep_config.build_c_float = mode == kModeNaive;
     prep_config.row_bits = mode == kModeRows32 ? 32 : 16;
     prep_config.keep_double_c = true;
@@ -183,6 +184,7 @@ int RunSelfTest(int mode, uint64_t samples) {
     run_config.walk_len = kWalkLen;
     run_config.region_div = 64;  // a small bitmap - not used, just allocated
     run_config.mode = mode;
+    run_config.early_marks = false;  // the exact gate is about end states
     run_config.dump_walks_path = dump_path;
     run_config.dump_walks_count = samples;
     RunSampling(prep, run_config);

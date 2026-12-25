@@ -31,8 +31,10 @@ struct Args {
     int walk_len = 31;
     int s_max = -1;  // default: walk_len - 27 (validated against dist[solved])
     int region_div = 8;
-    int sampling = 0;  // 0 = rows, 1 = naive
+    int sampling = 3;  // 0 = rows, 1 = naive, 2 = fused, 3 = alias (default)
     int row_bits = 16;
+    int interleave = 4;
+    bool early_marks = true;
     bool permute_index = false;
     uint64_t checkpoint_base = 1000000ULL;
     int num_devices = 0;  // 0 = all gpus
@@ -58,8 +60,20 @@ void PrintHelp() {
         "  --walk_len <n>         moves per walk (default 31)\n"
         "  --s_max <n>            slack range of the C table (default walk_len-27)\n"
         "  --region_div <n>       stored region = 1/n of the index range (default 8)\n"
-        "  --sampling <mode>      rows | naive (default rows)\n"
+        "  --sampling <mode>      alias | fused | rows | naive (default alias:\n"
+        "                         Walker alias sampling - one 4-byte entry per\n"
+        "                         rotation, NO scan, ~9.5e8 walks/s on a 4070\n"
+        "                         (6.4x the original), distribution-exact to\n"
+        "                         ~1e-5 but not walk-identical to the old\n"
+        "                         runs. 'fused' = the bit-identical fast mode;\n"
+        "                         'rows' = the leaner-tables fallback for\n"
+        "                         small vram)\n"
         "  --row_bits <n>         row quantization, 16 | 32 (default 16)\n"
+        "  --interleave <n>       walks per thread, 1 | 2 | 4 | 8 (default 4;\n"
+        "                         8 only with --sampling alias)\n"
+        "  --no_early_marks       disable marking states when a walk passes X\n"
+        "                         before the final move (default: on - each such\n"
+        "                         visit is a free <=walk_len witness)\n"
         "  --permute_index <b>    idx' = idx * 15485863 % N for the region test (default 0)\n"
         "  --checkpoint_base <n>  first checkpoint walk count, then doubling (default 1e6)\n"
         "  --devices <n>          number of gpus (0 = all, default 0)\n"
@@ -257,8 +271,12 @@ int main(int argc, char* argv[]) {
                 args.sampling = 0;
             } else if (mode == "naive") {
                 args.sampling = 1;
+            } else if (mode == "fused") {
+                args.sampling = 2;
+            } else if (mode == "alias") {
+                args.sampling = 3;
             } else {
-                LOG_CRITICAL("--sampling must be rows or naive");
+                LOG_CRITICAL("--sampling must be rows, naive, fused or alias");
             }
         } else if (opt == "--row_bits") {
             uint32_t value = 0;
@@ -267,6 +285,15 @@ int main(int argc, char* argv[]) {
                 LOG_CRITICAL("bad --row_bits (16 | 32)");
             }
             args.row_bits = int(value);
+        } else if (opt == "--interleave") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--interleave"), value) ||
+                (value != 1 && value != 2 && value != 4 && value != 8)) {
+                LOG_CRITICAL("bad --interleave (1 | 2 | 4 | 8)");
+            }
+            args.interleave = int(value);
+        } else if (opt == "--no_early_marks") {
+            args.early_marks = false;
         } else if (opt == "--permute_index") {
             uint64_t value = 0;
             if (!ParseUint64(need_value("--permute_index"), value)) {
@@ -327,7 +354,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (args.self_test) {
-        const int mode = args.sampling == 1   ? edgecov::kModeNaive
+        const int mode = args.sampling == 1    ? edgecov::kModeNaive
+                         : args.sampling == 2  ? edgecov::kModeFused
+                         : args.sampling == 3  ? edgecov::kModeAlias
                          : args.row_bits == 16 ? edgecov::kModeRows16
                                                : edgecov::kModeRows32;
         const uint64_t samples =
@@ -352,7 +381,7 @@ int main(int argc, char* argv[]) {
     prep_config.x_slot = args.x_slot;
     prep_config.x_sym = args.x_sym;
     prep_config.s_max = args.s_max;
-    prep_config.build_rows = args.sampling == 0;
+    prep_config.build_rows = args.sampling != 1;  // rows16/rows32/fused
     prep_config.build_c_float = args.sampling == 1;
     prep_config.row_bits = args.row_bits;
 
@@ -362,8 +391,9 @@ int main(int argc, char* argv[]) {
         cache_path = Settings::GetRootPath() + "edge_coverage/cache/prep_" +
                      std::to_string(args.x_slot) + "_" + std::to_string(int(args.x_sym)) +
                      "_s" + std::to_string(args.s_max) + "_" +
-                     (args.sampling == 0 ? (args.row_bits == 16 ? "rows16" : "rows32")
-                                         : "cfloat") + ".bin";
+                     (args.sampling == 1 ? "cfloat"
+                                         : (args.row_bits == 16 ? "rows16" : "rows32")) +
+                     ".bin";
     } else if (cache_path == "none") {
         cache_path = "";
     }
@@ -409,9 +439,13 @@ int main(int argc, char* argv[]) {
     run_config.s_max = args.s_max;
     run_config.walk_len = args.walk_len;
     run_config.region_div = args.region_div;
-    run_config.mode = args.sampling == 1   ? edgecov::kModeNaive
-                      : args.row_bits == 16 ? edgecov::kModeRows16
-                                            : edgecov::kModeRows32;
+    run_config.mode = args.sampling == 1     ? edgecov::kModeNaive
+                      : args.sampling == 2   ? edgecov::kModeFused
+                      : args.sampling == 3   ? edgecov::kModeAlias
+                      : args.row_bits == 16  ? edgecov::kModeRows16
+                                             : edgecov::kModeRows32;
+    run_config.interleave = args.interleave;
+    run_config.early_marks = args.early_marks;
     run_config.permute_index = args.permute_index;
     run_config.checkpoint_base = args.checkpoint_base;
     run_config.num_devices = args.num_devices;
