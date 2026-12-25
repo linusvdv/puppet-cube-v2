@@ -104,6 +104,15 @@ __device__ void RunWalk(const KernelParams& p, uint64_t walk_idx,
         const uint64_t draw = rng.Next();
         uint8_t rot;
 
+        // table inconsistency guard: with consistent tables s stays in
+        // [0, s_max] (a move is only picked when its remaining slack is
+        // valid) - a corrupted table would underflow s and the row index
+        // below would read out of bounds, so degrade to a counted violation
+        if (int(s) < 0 || int(s) > int(p.s_max)) {
+            atomicAdd(&p.counters->bad_row, 1);
+            return;
+        }
+
         if (Mode == kModeRows16 || Mode == kModeRows32) {
             // sample the move from the cumulative row of (v, s): the entry
             // index IS the standard rotation, zero-weight (illegal or
@@ -157,7 +166,7 @@ __device__ void RunWalk(const KernelParams& p, uint64_t walk_idx,
                 if (DRotate(p, uslot, usym, uint8_t(r_i))) {
                     const size_t u = size_t(uslot) * 6 + usym;
                     const int t = int(s) - 1 - int(p.dist[u]) + dist_v;
-                    if (t >= 0) {
+                    if (t >= 0 && t <= int(p.s_max)) {
                         w = p.c[size_t(t) * p.stride + u];
                     }
                 }
@@ -421,6 +430,16 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
     ctx.num_blocks = int(prop.multiProcessorCount) * blocks_per_sm;
     ctx.bitmap_bytes = size_t(region_bits) / 8;
 
+    // __constant__ memory is PER DEVICE - every gpu needs its own copy of
+    // the tiny tables (the classic multi gpu gotcha: uploading them once
+    // on device 0 leaves the other devices with zeroed constants and the
+    // walk kernel reads out of bounds)
+    CUDA_CHECK(cudaMemcpyToSymbol(c_em, em, sizeof(em)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_conj_rot, corner::conj_rot.data(),
+                                  sizeof(c_conj_rot)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_sym_change, corner::sym_change.data(),
+                                  sizeof(c_sym_change)));
+
     // the per device memory check
     size_t free_mem = 0;
     size_t total_mem = 0;
@@ -632,11 +651,6 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
     }
 
     CUDA_CHECK(cudaSetDevice(0));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_em, em, sizeof(em)));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_conj_rot, corner::conj_rot.data(),
-                                  sizeof(c_conj_rot)));
-    CUDA_CHECK(cudaMemcpyToSymbol(c_sym_change, corner::sym_change.data(),
-                                  sizeof(c_sym_change)));
 
     std::vector<DeviceContext> devices{size_t(num_devices)};
     for (int g = 0; g < num_devices; g++) {
