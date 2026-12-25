@@ -1,0 +1,49 @@
+#pragma once
+
+#include <string>
+
+#include "prep.hpp"
+
+namespace edgecov {
+
+// 0 = rows16 (u16 cumulative rows), 1 = rows32 (fp32), 2 = naive (C + dist)
+constexpr int kModeRows16 = 0;
+constexpr int kModeRows32 = 1;
+constexpr int kModeNaive = 2;
+
+// one dumped walk record (binary layout, 72 bytes) - the checker replays
+// these move lists through the solver
+struct WalkRecord {
+    uint8_t moves[34];  // the walk's rotations (standard order), walk_len used
+    uint8_t e[12];      // the final edges: e[piece] = 2*slot + marker
+    uint32_t slot;      // the final corner slot (== x_slot)
+    uint8_t sym;        // the final corner sym (== x_sym)
+    uint8_t s;          // the final slack (== 0)
+    uint8_t parity;     // the final edge permutation parity (== parity_x)
+    uint8_t reserved;
+    uint32_t reserved2;
+    uint64_t idx;       // the encoded (permuted) edge state id
+};
+static_assert(sizeof(WalkRecord) == 72, "the record layout is part of the dump format");
+
+struct RunConfig {
+    uint64_t k = 0;
+    uint64_t seed = 0;
+    int s_max = 4;
+    int walk_len = 31;
+    int region_div = 8;
+    int mode = kModeRows16;
+    bool permute_index = false;
+    uint64_t checkpoint_base = 1000000;
+    int num_devices = 0;  // 0 = all gpus; the walk indices split contiguously
+    std::string dump_walks_path;
+    uint64_t dump_walks_count = 0;
+    std::string dump_bitmap_path;
+};
+
+// uploads the prep tables to the device and runs the checkpointed
+// sampling loop (incl. the requested dumps). Hard-exits on cuda errors
+// (a failed bitmap allocation suggests a smaller --region_div).
+void RunSampling(const Prep& prep, const RunConfig& config);
+
+}  // namespace edgecov

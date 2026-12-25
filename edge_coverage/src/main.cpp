@@ -1,0 +1,423 @@
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "logger.hpp"
+#include "prep.hpp"
+#include "self_test.hpp"
+#include "settings.hpp"
+#include "utils.hpp"
+#include "walk.hpp"
+
+// the one Settings member the reused solver sources need (utils.hpp's
+// GetFilePath reads it); settings.cpp itself is not linked into this tool
+std::string Settings::root_path;
+
+namespace {
+
+struct Args {
+    // the sampling run
+    uint64_t k = 1000000000ULL;
+    uint64_t seed = 0;
+    uint32_t x_slot = edgecov::kDefaultXSlot;
+    uint8_t x_sym = edgecov::kDefaultXSym;
+    int walk_len = 31;
+    int s_max = -1;  // default: walk_len - 27 (validated against dist[solved])
+    int region_div = 8;
+    int sampling = 0;  // 0 = rows, 1 = naive
+    int row_bits = 16;
+    bool permute_index = false;
+    uint64_t checkpoint_base = 1000000ULL;
+    int num_devices = 0;  // 0 = all gpus
+    std::string dump_walks_path;
+    uint64_t dump_walks_count = 0;
+    std::string dump_bitmap_path;
+    std::string dump_descent_path;
+    std::string prep_cache;  // "" disables; default <root>/edge_coverage/cache/...
+    bool check_x = false;
+    bool self_test = false;
+};
+
+
+void PrintHelp() {
+    std::cout <<
+        "edge_cov: edge state distribution of 31-move walks to a fixed corner state\n"
+        "\n"
+        "  --k <n>                walks to sample (default 1e9)\n"
+        "  --seed <n>             random seed (default 0)\n"
+        "  --x_slot <n>           corner slot of X (default 1922819, the smallest of the\n"
+        "                         3x slots among the 33 origin depth-31 positions)\n"
+        "  --x_sym <n>            corner sym of X (default 0)\n"
+        "  --walk_len <n>         moves per walk (default 31)\n"
+        "  --s_max <n>            slack range of the C table (default walk_len-27)\n"
+        "  --region_div <n>       stored region = 1/n of the index range (default 8)\n"
+        "  --sampling <mode>      rows | naive (default rows)\n"
+        "  --row_bits <n>         row quantization, 16 | 32 (default 16)\n"
+        "  --permute_index <b>    idx' = idx * 15485863 % N for the region test (default 0)\n"
+        "  --checkpoint_base <n>  first checkpoint walk count, then doubling (default 1e6)\n"
+        "  --devices <n>          number of gpus (0 = all, default 0)\n"
+        "  --dump_walks <n> <f>   dump the first n walks (moves, edges, idx) for validation\n"
+        "  --dump_bitmap <f>      write the raw bitmap after the run\n"
+        "  --dump_descent <f>     write the solved -> X descent move list\n"
+        "  --prep_cache <f>       prep cache file ('' = the default location, 'none' disables)\n"
+        "  --check_x              per-sym diagnostic for --x_slot, then exit\n"
+        "  --self_test            small case validation (X' at dist 3, slack 2)\n"
+        "  --root_path <path>     path to the puppet-cube-v2 repo root\n"
+        "  -l <level>             log level (critical|error|warning|info|all|extra|memory)\n"
+        "  -h                     this help\n";
+}
+
+
+bool ParseUint64(const char* text, uint64_t& out) {
+    try {
+        out = std::stoull(text);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ParseUint32(const char* text, uint32_t& out) {
+    uint64_t value = 0;
+    if (!ParseUint64(text, value) || value > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = uint32_t(value);
+    return true;
+}
+
+
+void ParseLogLevel(const char* text) {
+    const std::string level = text;
+    if (level == "critical") {
+        Logger::SetLoggerLevel(LoggerLevel::kCriticalError);
+    } else if (level == "error") {
+        Logger::SetLoggerLevel(LoggerLevel::kError);
+    } else if (level == "warning") {
+        Logger::SetLoggerLevel(LoggerLevel::kWarning);
+    } else if (level == "info") {
+        Logger::SetLoggerLevel(LoggerLevel::kInfo);
+    } else if (level == "all") {
+        Logger::SetLoggerLevel(LoggerLevel::kAll);
+    } else if (level == "extra") {
+        Logger::SetLoggerLevel(LoggerLevel::kExtra);
+    } else if (level == "memory") {
+        Logger::SetLoggerLevel(LoggerLevel::kMemory);
+    } else {
+        LOG_WARNING("not recognized log level:", level);
+    }
+}
+
+
+// the default root path: <argv0 dir>/../../ (build_edge/bin/edge_cov ->
+// the repo root), the same convention as the main binary
+std::string DefaultRootPath(const char* argv0) {
+    std::string path = argv0 ? argv0 : "";
+    const std::size_t place = path.find_last_of("/\\");
+    if (place != std::string::npos) {
+        path = path.substr(0, place);
+    } else {
+        path = ".";
+    }
+    path.append("/../../");
+    return path;
+}
+
+
+// ==================== --check_x ====================
+// answers the live combo question before a run: for every sym of the
+// requested slot, whether it is a live combo, dist[solved], C[solved][s]
+// for all s, and the parity - plus a census of all h=27 slots
+void RunCheckX(const Args& args, int s_max) {
+    // the census: do all distance-27 slots have all 6 syms live?
+    {
+        uint32_t h27_slots = 0;
+        uint32_t h27_all_live = 0;
+        uint32_t h27_live_combos = 0;
+        std::vector<uint32_t> missing;
+        for (uint32_t slot = 0; slot < corner::kNumSlots; slot++) {
+            if ((corner::word[size_t(slot) * corner::kNumSym] & 0xFF) != 27) {
+                continue;
+            }
+            h27_slots++;
+            uint32_t live = 0;
+            for (int sym = 0; sym < corner::kNumSym; sym++) {
+                live += edgecov::IsLiveCombo(slot, uint8_t(sym)) ? 1u : 0u;
+            }
+            h27_live_combos += live;
+            if (live == corner::kNumSym) {
+                h27_all_live++;
+            } else if (missing.size() < 16) {
+                missing.push_back(slot);
+            }
+        }
+        LOG_ALL("[check_x] corner slots at distance 27:", h27_slots,
+                "- with all 6 syms live:", h27_all_live,
+                "- live combos:", h27_live_combos, "of", h27_slots * 6);
+        if (!missing.empty()) {
+            LOG_ALL("[check_x] slots with missing syms:", missing);
+        }
+    }
+
+    for (int sym = 0; sym < corner::kNumSym; sym++) {
+        if (!edgecov::IsLiveCombo(args.x_slot, uint8_t(sym))) {
+            LOG_ALL("[check_x] slot", args.x_slot, "sym", sym, ": PHANTOM combo");
+            continue;
+        }
+        edgecov::PrepConfig config;
+        config.x_slot = args.x_slot;
+        config.x_sym = uint8_t(sym);
+        config.s_max = s_max;
+        config.keep_double_c = true;
+        edgecov::Prep prep;
+        edgecov::BuildPrep(prep, config, /*require_paths=*/false);
+        std::string cs;
+        for (int s = 0; s <= s_max; s++) {
+            cs += (s ? " " : "") + std::to_string(prep.c_solved[s]);
+        }
+        const bool usable = prep.dist_solved == 27 &&
+                            prep.c_solved[s_max] > 0;
+        LOG_ALL("[check_x] slot", args.x_slot, "sym", sym, ":",
+                usable ? "USABLE as X" : "NOT usable as X",
+                "- dist[solved]:", prep.dist_solved,
+                "- C[solved][0..", s_max, "]:", cs,
+                "- parity:", int(prep.parity_x),
+                "- eccentricity:", prep.max_level,
+                "- visited:", prep.visited);
+    }
+}
+
+}  // namespace
+
+
+int main(int argc, char* argv[]) {
+    FixAllocatorThreshold();
+    Args args;
+    std::string root_path_override;
+
+    for (int i = 1; i < argc; i++) {
+        const std::string opt = argv[i];
+        auto need_value = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                LOG_CRITICAL("missing argument for", name);
+            }
+            return argv[++i];
+        };
+        if (opt == "-h" || opt == "--help") {
+            PrintHelp();
+            return 0;
+        } else if (opt == "-l") {
+            ParseLogLevel(need_value("-l"));
+        } else if (opt == "--k") {
+            if (!ParseUint64(need_value("--k"), args.k)) {
+                LOG_CRITICAL("bad --k");
+            }
+        } else if (opt == "--seed") {
+            if (!ParseUint64(need_value("--seed"), args.seed)) {
+                LOG_CRITICAL("bad --seed");
+            }
+        } else if (opt == "--x_slot") {
+            if (!ParseUint32(need_value("--x_slot"), args.x_slot)) {
+                LOG_CRITICAL("bad --x_slot");
+            }
+        } else if (opt == "--x_sym") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--x_sym"), value) || value > 5) {
+                LOG_CRITICAL("bad --x_sym");
+            }
+            args.x_sym = uint8_t(value);
+        } else if (opt == "--walk_len") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--walk_len"), value) || value < 1 || value > 34) {
+                LOG_CRITICAL("bad --walk_len (1..34)");
+            }
+            args.walk_len = int(value);
+        } else if (opt == "--s_max") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--s_max"), value) || value > 7) {
+                LOG_CRITICAL("bad --s_max (0..7)");
+            }
+            args.s_max = int(value);
+        } else if (opt == "--region_div") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--region_div"), value) || value < 1 || value > 64) {
+                LOG_CRITICAL("bad --region_div");
+            }
+            args.region_div = int(value);
+        } else if (opt == "--sampling") {
+            const std::string mode = need_value("--sampling");
+            if (mode == "rows") {
+                args.sampling = 0;
+            } else if (mode == "naive") {
+                args.sampling = 1;
+            } else {
+                LOG_CRITICAL("--sampling must be rows or naive");
+            }
+        } else if (opt == "--row_bits") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--row_bits"), value) ||
+                (value != 16 && value != 32)) {
+                LOG_CRITICAL("bad --row_bits (16 | 32)");
+            }
+            args.row_bits = int(value);
+        } else if (opt == "--permute_index") {
+            uint64_t value = 0;
+            if (!ParseUint64(need_value("--permute_index"), value)) {
+                LOG_CRITICAL("bad --permute_index");
+            }
+            args.permute_index = value != 0;
+        } else if (opt == "--checkpoint_base") {
+            if (!ParseUint64(need_value("--checkpoint_base"), args.checkpoint_base) ||
+                args.checkpoint_base < 1) {
+                LOG_CRITICAL("bad --checkpoint_base");
+            }
+        } else if (opt == "--devices") {
+            uint32_t value = 0;
+            if (!ParseUint32(need_value("--devices"), value) || value > 64) {
+                LOG_CRITICAL("bad --devices (0..64, 0 = all)");
+            }
+            args.num_devices = int(value);
+        } else if (opt == "--dump_walks") {
+            if (!ParseUint64(need_value("--dump_walks"), args.dump_walks_count) ||
+                args.dump_walks_count < 1) {
+                LOG_CRITICAL("bad --dump_walks");
+            }
+            args.dump_walks_path = need_value("--dump_walks <count> <file>");
+        } else if (opt == "--dump_bitmap") {
+            args.dump_bitmap_path = need_value("--dump_bitmap");
+        } else if (opt == "--dump_descent") {
+            args.dump_descent_path = need_value("--dump_descent");
+        } else if (opt == "--prep_cache") {
+            args.prep_cache = need_value("--prep_cache");
+        } else if (opt == "--check_x") {
+            args.check_x = true;
+        } else if (opt == "--self_test") {
+            args.self_test = true;
+        } else if (opt == "--root_path") {
+            root_path_override = need_value("--root_path");
+        } else {
+            LOG_WARNING("unrecognized option:", opt, "(see -h)");
+        }
+    }
+
+    Settings::SetRootPath(!root_path_override.empty() ? root_path_override
+                                                      : DefaultRootPath(argv[0]));
+    if (args.s_max < 0) {
+        args.s_max = args.walk_len - 27;  // the default X sits at corner distance 27
+    }
+    if (args.s_max < 0) {
+        LOG_CRITICAL("walk_len", args.walk_len,
+                     "is shorter than the corner distance 27 - no walk to X exists");
+    }
+
+    RotationInit();
+    corner::Init();
+    edgecov::BuildEm();
+
+    if (args.check_x) {
+        RunCheckX(args, args.s_max);
+        return 0;
+    }
+
+    if (args.self_test) {
+        const int mode = args.sampling == 1   ? edgecov::kModeNaive
+                         : args.row_bits == 16 ? edgecov::kModeRows16
+                                               : edgecov::kModeRows32;
+        const uint64_t samples =
+            std::clamp<uint64_t>(args.k, 100000ULL, 2000000ULL);
+        if (samples != args.k) {
+            LOG_WARNING("--self_test clamps the sample count to [1e5, 2e6]:",
+                        samples);
+        }
+        return edgecov::RunSelfTest(mode, samples);
+    }
+
+    // ==================== the prep (build or cache) ====================
+    if (args.region_div < 1 || args.region_div > 64 ||
+        (args.region_div & (args.region_div - 1)) != 0) {
+        LOG_CRITICAL("--region_div must be a power of two in 1..64");
+    }
+    if (args.sampling == 0 && args.row_bits != 16 && args.row_bits != 32) {
+        LOG_CRITICAL("--row_bits must be 16 or 32");
+    }
+
+    edgecov::PrepConfig prep_config;
+    prep_config.x_slot = args.x_slot;
+    prep_config.x_sym = args.x_sym;
+    prep_config.s_max = args.s_max;
+    prep_config.build_rows = args.sampling == 0;
+    prep_config.build_c_float = args.sampling == 1;
+    prep_config.row_bits = args.row_bits;
+
+    std::string cache_path = args.prep_cache;  // "" = default location, "none" = off
+    if (cache_path.empty()) {
+        // the default cache location: <root>/edge_coverage/cache/
+        cache_path = Settings::GetRootPath() + "edge_coverage/cache/prep_" +
+                     std::to_string(args.x_slot) + "_" + std::to_string(int(args.x_sym)) +
+                     "_s" + std::to_string(args.s_max) + "_" +
+                     (args.sampling == 0 ? (args.row_bits == 16 ? "rows16" : "rows32")
+                                         : "cfloat") + ".bin";
+    } else if (cache_path == "none") {
+        cache_path = "";
+    }
+
+    edgecov::Prep prep;
+    if (!cache_path.empty() && edgecov::LoadPrepCache(prep, prep_config, cache_path)) {
+        LOG_ALL("prep: loaded from cache", cache_path);
+    } else {
+        edgecov::BuildPrep(prep, prep_config);
+        if (!cache_path.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(
+                std::filesystem::path(cache_path).parent_path(), ec);
+            edgecov::SavePrepCache(prep, cache_path);
+            LOG_ALL("prep: cache written to", cache_path);
+        }
+    }
+
+    if (prep.dist_solved + args.s_max != args.walk_len) {
+        LOG_CRITICAL("walk_len", args.walk_len, "!= dist[solved] + s_max (",
+                     prep.dist_solved, "+", args.s_max,
+                     ") - the C table only covers that walk length");
+    }
+    LOG_ALL("run: X = (", args.x_slot, ",", int(args.x_sym), ") - parity",
+            int(prep.parity_x), "- C[solved][s_max]", prep.c_solved[args.s_max]);
+
+    if (!args.dump_descent_path.empty()) {
+        SaveFileAtomic("descent dump", args.dump_descent_path,
+                       [&](std::FILE* file) {
+                           for (uint8_t rot : prep.descent) {
+                               if (std::fprintf(file, "%s\n",
+                                                idx_to_rot_rep[rot].name.c_str()) < 0) {
+                                   return false;
+                               }
+                           }
+                           return true;
+                       });
+    }
+
+    edgecov::RunConfig run_config;
+    run_config.k = args.k;
+    run_config.seed = args.seed;
+    run_config.s_max = args.s_max;
+    run_config.walk_len = args.walk_len;
+    run_config.region_div = args.region_div;
+    run_config.mode = args.sampling == 1   ? edgecov::kModeNaive
+                      : args.row_bits == 16 ? edgecov::kModeRows16
+                                            : edgecov::kModeRows32;
+    run_config.permute_index = args.permute_index;
+    run_config.checkpoint_base = args.checkpoint_base;
+    run_config.num_devices = args.num_devices;
+    run_config.dump_walks_path = args.dump_walks_path;
+    run_config.dump_walks_count = args.dump_walks_count;
+    run_config.dump_bitmap_path = args.dump_bitmap_path;
+    edgecov::RunSampling(prep, run_config);
+    return 0;
+}

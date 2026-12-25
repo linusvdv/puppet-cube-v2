@@ -50,6 +50,11 @@ public:
     static std::string GetRootPath() {
         return root_path;
     }
+    // standalone tools that link solver sources without settings.cpp
+    // (edge_coverage) set the root path themselves
+    static void SetRootPath(const std::string& path) {
+        root_path = path;
+    }
     static bool UseCuda() {
         return use_cuda;
     }

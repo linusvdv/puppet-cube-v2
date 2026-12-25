@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "common.hpp"
+#include "corner.hpp"
+#include "rotation.hpp"
+
+namespace edgecov {
+
+// the piece level edge transition [std rot][2*slot + marker] ->
+// 2*new_slot + new_marker: the solver's own model, a verbatim port of
+// joint.cpp BuildPairModel::edge_trans (markers over the slot's 2
+// orientation vectors; a slice move turns the two outer layers - the
+// solver's bookkeeping convention M = R + L')
+extern uint8_t em[kNumRot][24];
+
+
+// the precomputed sampling tables for one fixed corner state X
+// (X = (x_slot, x_sym), every walk ends at X after walk_len moves)
+struct Prep {
+    uint32_t x_slot = 0;
+    uint8_t x_sym = 0;
+    int s_max = 4;  // the slack range of the C table (walk_len - dist[solved])
+
+    std::vector<uint8_t> dist;    // [slot*6 + sym], distance to X, 0xFF = unreachable
+    std::vector<double> c;        // [s][slot*6 + sym], # paths of length dist+s from the state to X
+    std::vector<float> c_float;   // the same as float (naive sampling mode)
+    std::vector<uint16_t> rows16; // [(slot*6+sym)*(s_max+1) + s][18], cumulative u16 (rows mode)
+    std::vector<float> rows32;    // the same layout, normalized cumulative fp32
+
+    // scalars of interest (restored by the prep cache even without the arrays)
+    int dist_solved = -1;      // dist[solved corner state], 27 for the default X
+    double c_solved[8] = {};   // C[solved][s] for s = 0..s_max (s_max <= 7)
+    uint64_t visited = 0;      // BFS reachability count from X (== kExpectedReachable)
+    int max_level = -1;        // the eccentricity of X (diagnostic)
+    uint8_t parity_x = 0;      // the corner permutation parity of X (== edge parity)
+    std::vector<uint8_t> descent;  // one solved -> X path (dist_solved moves)
+};
+
+
+struct PrepConfig {
+    uint32_t x_slot = 0;
+    uint8_t x_sym = 0;
+    int s_max = 4;
+    bool build_c_float = false;  // naive sampling mode
+    bool build_rows = false;     // rows sampling mode
+    int row_bits = 16;           // 16 (u16) or 32 (fp32)
+    bool keep_double_c = false;  // diagnostics / the self test keep C[solved][*]
+};
+
+
+void BuildEm();
+bool IsLiveCombo(uint32_t slot, uint8_t sym);
+
+// BFS + the C DP (+ the requested output arrays). Validates: live combo,
+// visited == kExpectedReachable, and C[solved][s_max] > 0 when
+// require_paths (a walk of walk_len = dist[solved] + s_max exists).
+void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths = true);
+
+// the prep cache (keyed by the config; only the built arrays are stored).
+// LoadPrepCache returns false when there is no matching cache file.
+bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path);
+void SavePrepCache(const Prep& prep, const std::string& path);
+
+}  // namespace edgecov
