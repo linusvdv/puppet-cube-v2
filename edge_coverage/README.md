@@ -286,6 +286,25 @@ unset bit):
 - `--count_only` verifies a bitmap in seconds WITHOUT the solver init:
   counts the unhit positions and prints first/last/idx-sum - cross
   check against the sampling run's `M - distinct` before a long search.
+- `--hub --hub_walk_len <n>` switches to HUB-DERIVATION mode: the bitmap
+  is a HUB run's dump (edge_cov `--x_slot <hub> --walk_len <d+4>`). Every
+  unhit hub edge state maps through each legal corner path of length
+  <= 31-walk_len to a CANDIDATE of the distance-27 state the path reaches
+  (the witnessed states map to <= 31-move witnesses the same way - solving
+  the candidates closes the reached slots). Candidates already witnessed
+  through another path to the same target are filtered via the bitmap.
+  `--x_slot/--x_sym` select the HUB; `--n` caps the solves PER TARGET;
+  `--hub_max_unhit` processes only the first n unhit (a test aid for
+  low-coverage bitmaps). Validated three ways: the empty path reproduces
+  the direct mode's candidate list exactly, the em-based mapping matches
+  the solver's own joint::RotateState on full states, and the path
+  composition round-trips. **Full proofs need the hub run at --region_div 1**
+  (a 1/8 bitmap only derives the image of that region - same walk cost,
+  61 GB bitmap). Batch covers: 24 runs of 26-hubs (2 slots each, ~96% of
+  the direct coverage efficiency), 12 runs of 24-hubs or 8 runs of
+  23-hubs (~6-10 slots each, 72-77% efficiency, deeper hubs risk a floor
+  of unwitnessable deep states - measure the unhit with --count_only
+  first).
 - **Scanner bug (Dec 2026, found on a 100x-coverage bitmap)**: the old
   `Next()` tested `word_ & mask_` - ALL remaining bits of the word at
   once - so it only yielded unhit positions lying ABOVE their word's
