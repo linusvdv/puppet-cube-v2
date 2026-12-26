@@ -63,7 +63,7 @@ cmake -B build_edge -S edge_coverage && cmake --build build_edge -j
 
 Options (see `-h`): `--k --seed --x_slot --x_sym --walk_len --s_max
 --region_div --sampling alias|fused|rows|naive --interleave 1|2|4|8
---row_bits 16|32 --no_early_marks --permute_index
+--row_bits 16|32 --no_early_marks --permute_index --filter_dup
 --checkpoint_base --dump_walks <n> <file> --dump_bitmap <file>
 --dump_descent <file> --prep_cache <file|none> --root_path -l`.
 
@@ -78,6 +78,57 @@ instead of ~5 GiB — L2-resident** (the live subset is ~23 MiB, under
 the 4070's 32 MB L2). The renumbering is pure relabeling: checkpoint
 counts are bit-identical to the pre-renumbering binaries (validated
 over 4e9 walks in both modes).
+
+### The duplicate-rotation filtered measure (`--filter_dup`, alias mode)
+
+Samples uniformly from the paths with **no adjacent
+DuplicateRotations pair** (the "clean" measure) instead of all paths.
+Rationale (measured, Dec 2026): 95.4% of the unfiltered walks contain
+such a pair (mean 2.74/walk — same-axis commuting reorderings like
+R L' <-> L' R and slice compositions like R M' = L), and the inflation
+concentrates on "free" end states — states seen 2x+ in a 20M-walk dump
+are ~99.8% duplicate-inflated. The clean measure reallocates mass
+monotonically toward deep states (per-depth clean fractions 0% d27,
+0.27% d28, 3.6% d29, 8.9% d30 → mass multipliers 0.06x / 0.78x /
+**1.90x at d30**, the bulk of the coverage tail) - flatter coverage
+per walk, fewer walks for the same tail coverage (the d30/d31 states
+are the unhit ones at high k).
+
+Implementation: the DP tracks the LAST move —
+`F[v][s][L] = # clean paths whose first move is not a dup pair with L`
+(L = 18: the walk start, no restriction) over the usable combos only
+(~99 MB doubles — cheaper than the unfiltered DP). The row weights
+`w[rot] = F[u][t][rot]` do not depend on L, so one weight vector per
+(v, s) serves all 19 masked cum-rows (`rows16_f`, new space, 446 MB).
+The kernel carries ONE extra byte (`last`) and reads the pre-masked
+alias row `[(combo,s,last)]` — **no dup logic on device, and the walk
+can never enter a zero-total row** (it only steps into rows whose F was
+a positive sampled weight). The exact sampler cannot get stuck; states
+whose 31-paths are all dirty (the shallow classes) simply never get
+witnessed and end up as solvable unhit candidates instead.
+
+Costs: the alias rows grow 19x (~891 MB device) and leave L2 —
+measured **8.2-9.1e8 walks/s** on the 4070 (1.6-1.8x slower than the
+unfiltered 1.5e9; the A100's 2 TB/s HBM should suffer less). The
+`fused`/`rows`/`naive` modes stay unfiltered. The prep cache version
+bumped to 2 (old caches regenerate in ~3 s).
+
+**Local A/B (k=1e12, region 1/8, equal seed, 4070)**: unhit
+11.12e9 filtered vs 21.90e9 unfiltered — **half the unhit at equal
+k** (λ≈2, the mid-tail; the extreme tail gains more, see the depth
+probe). The filtered run's distinct sits 5.1% below the uniform
+expectation where the unfiltered one sits 25.0% below — the measure
+is dramatically flatter.
+
+Validation: the self test enumerates all CLEAN paths of the small case
+exactly (107 of 373) and checks `F[solved][2] == 107` + the sampled
+distribution (all buckets < 1 sigma); at production scale
+`F[solved][4]/C[solved][4] = 4.563%` matches the empirically measured
+clean rate (4.65% over 20M dumped walks); a 20M filtered dump has 0
+dup-pair walks, 0 bad ends; run-twice determinism incl. the cache
+round-trip; and the end-state depth profile of a fresh filtered dump
+(d29 36.8%, d30 60.8%) reproduces the depth probe's clean-measure
+column (36.7% / 62.3%).
 
 - **alias** (default): Walker alias sampling - the rows16 weights
   repackaged on device at startup (~0.016 s) into ONE 4-byte entry per

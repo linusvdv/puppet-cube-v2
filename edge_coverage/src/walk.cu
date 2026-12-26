@@ -69,8 +69,12 @@ struct KernelParams {
     uint16_t* rows16;        // [(combo * (s_max+1) + s) * 18 + rot]
     float* rows32;           // the same layout
     uint8_t* fused;          // [new_combo * (s_max+1) + s] * 108 (fused mode)
-    uint32_t* alias_rows;    // [new_combo * (s_max+1) + s] * 18 (alias mode)
+    uint32_t* alias_rows;    // [new_combo * (s_max+1) + s] * 18 (alias mode);
+                              // filtered: [... + s) * kNumLast + last] * 18
     uint32_t* trans;         // [new_combo * 18 + rot] (alias/fused modes)
+    uint32_t filter_dup;     // 0/1: the alias rows are last-move tracked
+                              // (rows16_f); the kernel carries `last`
+    uint16_t* rows16_f;      // the filtered cums (generation input only)
     uint32_t* new_of_old;    // [old combo] -> new id (generation only)
     uint32_t* old_of_new;    // [new combo] -> old id (generation only)
     unsigned long long* bitmap;
@@ -184,6 +188,8 @@ struct WalkState {
     uint8_t sym;
     uint32_t s;
     int dist_v;
+    uint8_t last;  // the previous move (filter_dup alias mode only;
+                   // kLastNone at the walk start)
     uint8_t e[kNumEdges];
     uint8_t outcome = kAlive;
     WalkRecord* rec = nullptr;
@@ -200,6 +206,7 @@ struct WalkState {
         }
         s = p.s_max;
         dist_v = int(p.dist_solved);
+        last = uint8_t(kLastNone);
         rec = record;
 #pragma unroll
         for (int i = 0; i < kNumEdges; i++) {
@@ -235,10 +242,18 @@ struct WalkState {
             // PARALLEL with the entry (both addresses are known before
             // the compare); only an alias fire needs a second, dependent
             // load. The entry's t==0 && a==255 marks a never-visited row.
+            // filter_dup: the row is indexed by the previous move too -
+            // the pre-masked conditional of the clean measure (the walk
+            // can only step into rows whose F weight was positive, so a
+            // zero row is never entered).
             const uint32_t c = uint32_t(draw >> 32) % 18;
             const uint32_t r = uint32_t(draw & 0xFFFF);
+            const size_t row_base =
+                size_t(slot) * (p.s_max + 1) + s;
             const uint32_t* row =
-                p.alias_rows + (size_t(slot) * (p.s_max + 1) + s) * 18;
+                p.filter_dup != 0
+                    ? p.alias_rows + (row_base * kNumLast + last) * 18
+                    : p.alias_rows + row_base * 18;
             const uint32_t trans_direct = p.trans[size_t(slot) * 18 + c];
             const uint32_t entry = row[c];
             const uint32_t t = entry & 0xFFFF;
@@ -262,6 +277,7 @@ struct WalkState {
             s = int(s) - 1 - dist_u + dist_v;
             dist_v = dist_u;
             slot = ncombo;
+            last = rot;
             if (rec != nullptr) {
                 rec->moves[step] = rot;
             }
@@ -675,6 +691,75 @@ __global__ void GenFusedKernel(KernelParams p) {
 // ~1e-5 - below the u16 quantization the rows16 mode already carries.
 // t == 0 && a == 255 marks a never-visited row (all-zero cums).
 
+// the Walker/Vose fill shared by the alias generators: 18 u16 weights ->
+// 18 entries {threshold u16 | alias u8}. Accept c iff draw < t_c, else the
+// sample is a_c. Integer 16.16 heights over the SAME u16 weights keep
+// P(rot) = w/T to ~1e-5; t == 0 && a == 255 marks a never-visited row.
+// A zero-weight column is always matched (its 65536 deficit exceeds the
+// <= 9 rounding deficit of the whole row), so no draw can ever play it.
+__device__ inline void VoseFill(const uint32_t w[18], uint32_t total,
+                                uint32_t* row) {
+    if (total == 0) {
+        // never visited: every entry bails the walk
+#pragma unroll
+        for (int j = 0; j < 18; j++) {
+            row[j] = 255u << 16;
+        }
+        return;
+    }
+    // heights in 16.16 fixed point, capacity 65536 per column,
+    // sum 18 * 65536 (up to rounding <= 1 per column)
+    uint32_t h[18];
+#pragma unroll
+    for (int j = 0; j < 18; j++) {
+        h[j] = uint32_t((uint64_t(w[j]) * 18u * 65536u + total / 2) /
+                        total);
+    }
+    // the walker fill (Vose): each underfull column borrows its
+    // whole deficit from ONE overfull column (an overfull always
+    // has >= 65536 >= the deficit), so a single alias pointer per
+    // column suffices; an overfull that drops below capacity
+    // becomes underfull itself and is processed the same way.
+    // Defaults first (self-alias, own mass capped at 65535) - the
+    // matched underfulls then only need their alias set; the
+    // unmatched residue loses <= 18/65536 of the mass per row.
+    uint32_t t_out[18];
+    uint32_t a_out[18];
+    int small[18];
+    int large[18];
+    int ns = 0;
+    int nl = 0;
+#pragma unroll
+    for (int j = 0; j < 18; j++) {
+        t_out[j] = h[j] >= 65536u ? 65535u : h[j];
+        a_out[j] = uint32_t(j);
+        if (h[j] >= 65536u) {
+            large[nl++] = j;
+        } else {
+            small[ns++] = j;
+        }
+    }
+    while (ns > 0 && nl > 0) {
+        const int u = small[--ns];
+        const int o = large[nl - 1];
+        // t from the CURRENT height: a donor that dropped below
+        // capacity and was re-queued owns only its post-donation
+        // mass (the stale 65535 default would double count it)
+        t_out[u] = h[u];
+        a_out[u] = uint32_t(o);
+        h[o] -= 65536u - h[u];
+        if (h[o] < 65536u) {
+            nl--;  // o drops to underfull: process it as a consumer
+            small[ns++] = o;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 18; j++) {
+        row[j] = (a_out[j] << 16) | t_out[j];
+    }
+}
+
+
 __global__ void GenAliasKernel(KernelParams p) {
     __shared__ uint8_t sh_em[kEmBytes];
     __shared__ uint8_t sh_conj[kConjBytes];
@@ -729,63 +814,76 @@ __global__ void GenAliasKernel(KernelParams p) {
                 total += w[j];
             }
             uint32_t* row = p.alias_rows + (nu * (p.s_max + 1) + s) * 18;
-            if (total == 0) {
-                // never visited: every entry bails the walk
+            VoseFill(w, total, row);
+        }
+    }
+}
+
+
+// ==================== the filtered alias table generation ====================
+// one thread per usable combo: the same successor transitions as
+// GenAliasKernel (slack and last independent), plus the (s_max+1) x 19
+// masked rows built from rows16_f - which is ALREADY in the renumbered
+// space, so no old->new row mapping is needed here.
+__global__ void GenAliasFilteredKernel(KernelParams p) {
+    __shared__ uint8_t sh_em[kEmBytes];
+    __shared__ uint8_t sh_conj[kConjBytes];
+    __shared__ uint8_t sh_sym[kSymBytes];
+    LoadTinyTables(sh_em, sh_conj, sh_sym, int(threadIdx.x), int(blockDim.x));
+    __syncthreads();
+    const TinyTables tt{sh_em, sh_conj, sh_sym};
+
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    for (uint64_t nu = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         nu < p.num_new; nu += stride) {
+        const uint32_t old = p.old_of_new[nu];
+        const uint32_t slot = old / 6;
+        const uint8_t sym = uint8_t(old % 6);
+
+        // the successor transitions (slack and last independent), in the
+        // renumbered space
+        uint32_t trans[18];
 #pragma unroll
-                for (int j = 0; j < 18; j++) {
-                    row[j] = 255u << 16;
-                }
+        for (int j = 0; j < 18; j++) {
+            uint32_t nslot = slot;
+            uint8_t nsym = sym;
+            if (!DRotate(p, tt, nslot, nsym, uint8_t(j))) {
+                trans[j] = kFusedIllegal;
                 continue;
             }
-            // heights in 16.16 fixed point, capacity 65536 per column,
-            // sum 18 * 65536 (up to rounding <= 1 per column)
-            uint32_t h[18];
-#pragma unroll
-            for (int j = 0; j < 18; j++) {
-                h[j] = uint32_t((uint64_t(w[j]) * 18u * 65536u + total / 2) /
-                                total);
+            const uint32_t nold = nslot * 6 + nsym;
+            const uint32_t nnew = p.new_of_old[nold];
+            if (nnew == kNotUsable) {
+                trans[j] = kFusedIllegal;
+                continue;
             }
-            // the walker fill (Vose): each underfull column borrows its
-            // whole deficit from ONE overfull column (an overfull always
-            // has >= 65536 >= the deficit), so a single alias pointer per
-            // column suffices; an overfull that drops below capacity
-            // becomes underfull itself and is processed the same way.
-            // Defaults first (self-alias, own mass capped at 65535) - the
-            // matched underfulls then only need their alias set; the
-            // unmatched residue loses <= 18/65536 of the mass per row.
-            uint32_t t_out[18];
-            uint32_t a_out[18];
-            int small[18];
-            int large[18];
-            int ns = 0;
-            int nl = 0;
+            const uint32_t ndist = p.dist[nold];
+            trans[j] = (nnew << 8) | (ndist << 1) | 1u;
+        }
 #pragma unroll
-            for (int j = 0; j < 18; j++) {
-                t_out[j] = h[j] >= 65536u ? 65535u : h[j];
-                a_out[j] = uint32_t(j);
-                if (h[j] >= 65536u) {
-                    large[nl++] = j;
-                } else {
-                    small[ns++] = j;
+        for (int j = 0; j < 18; j++) {
+            p.trans[nu * 18 + j] = trans[j];
+        }
+
+        // the masked alias rows per (slack, last)
+        for (uint32_t s = 0; s <= p.s_max; s++) {
+            for (int l = 0; l < kNumLast; l++) {
+                const size_t rbase =
+                    ((size_t(nu) * (p.s_max + 1) + s) * kNumLast + l) * 18;
+                uint32_t w[18];
+                uint32_t total = 0;
+                uint16_t prev = 0;
+#pragma unroll
+                for (int j = 0; j < 18; j++) {
+                    const uint16_t cum = p.rows16_f[rbase + j];
+                    w[j] = uint32_t(cum) - prev;
+                    prev = cum;
+                    total += w[j];
                 }
-            }
-            while (ns > 0 && nl > 0) {
-                const int u = small[--ns];
-                const int o = large[nl - 1];
-                // t from the CURRENT height: a donor that dropped below
-                // capacity and was re-queued owns only its post-donation
-                // mass (the stale 65535 default would double count it)
-                t_out[u] = h[u];
-                a_out[u] = uint32_t(o);
-                h[o] -= 65536u - h[u];
-                if (h[o] < 65536u) {
-                    nl--;  // o drops to underfull: process it as a consumer
-                    small[ns++] = o;
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < 18; j++) {
-                row[j] = (a_out[j] << 16) | t_out[j];
+                uint32_t* row =
+                    p.alias_rows +
+                    ((size_t(nu) * (p.s_max + 1) + s) * kNumLast + l) * 18;
+                VoseFill(w, total, row);
             }
         }
     }
@@ -868,6 +966,7 @@ struct DeviceBuffers {
     uint8_t* fused = nullptr;
     uint32_t* alias_rows = nullptr;
     uint32_t* trans = nullptr;
+    uint16_t* rows16_f = nullptr;  // generation input (filtered mode)
     uint32_t* new_of_old = nullptr;  // generation only (renumbering)
     uint32_t* old_of_new = nullptr;  // generation only (renumbering)
     unsigned long long* bitmap = nullptr;
@@ -920,6 +1019,8 @@ void FillParams(KernelParams& p, const Prep& prep, const RunConfig& config,
     p.fused = buf.fused;
     p.alias_rows = buf.alias_rows;
     p.trans = buf.trans;
+    p.filter_dup = prep.filter_dup ? 1u : 0u;
+    p.rows16_f = buf.rows16_f;
     p.new_of_old = buf.new_of_old;
     p.old_of_new = buf.old_of_new;
     p.bitmap = buf.bitmap;
@@ -955,9 +1056,10 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
         LOG_CRITICAL("the prep has no renumbering - rebuild the prep cache");
     }
     const size_t fused_bytes = num_new * (prep.s_max + 1) * kFusedRowBytes;
-    const size_t alias_bytes =
-        num_new * (prep.s_max + 1) * 18 * sizeof(uint32_t) +
-        num_new * 18 * sizeof(uint32_t);
+    const size_t alias_alloc =
+        num_new * (prep.s_max + 1) * (prep.filter_dup ? kNumLast : 1) * 18 *
+        sizeof(uint32_t);
+    const size_t alias_bytes = alias_alloc + num_new * 18 * sizeof(uint32_t);
 
     // the per device memory check: the alias/fused modes peak while
     // generating (rows16 + slot tables + the renumbering maps + the
@@ -972,6 +1074,8 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
     const size_t renumber_maps =
         combos * sizeof(uint32_t) + num_new * sizeof(uint32_t);
     size_t need = ctx.bitmap_bytes + slot_tables;
+    const bool filtered_alias =
+        config.mode == kModeAlias && prep.filter_dup;
     need += config.mode == kModeRows16   ? prep.rows16.size() * 2
             : config.mode == kModeRows32 ? size_t(prep.rows32.size() * 4)
                                          : size_t(prep.c_float.size() * 4);
@@ -980,8 +1084,10 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
             fused_bytes + prep.rows16.size() * 2 + slot_tables + renumber_maps;
         need = std::max(gen_peak, fused_bytes + ctx.bitmap_bytes);
     } else if (config.mode == kModeAlias) {
+        const size_t gen_input =
+            filtered_alias ? prep.rows16_f.size() * 2 : prep.rows16.size() * 2;
         const size_t gen_peak =
-            alias_bytes + prep.rows16.size() * 2 + slot_tables + renumber_maps;
+            alias_bytes + gen_input + slot_tables + renumber_maps;
         need = std::max(gen_peak, alias_bytes + ctx.bitmap_bytes);
     }
     need += sizeof(DeviceCounters) + 8;
@@ -1019,7 +1125,7 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
                               prep.c_float.size() * sizeof(float),
                               cudaMemcpyHostToDevice));
     } else if (config.mode == kModeRows16 || config.mode == kModeFused ||
-               config.mode == kModeAlias) {
+               (config.mode == kModeAlias && !prep.filter_dup)) {
         CUDA_CHECK(cudaMalloc(&ctx.buf.rows16, prep.rows16.size() * sizeof(uint16_t)));
         CUDA_CHECK(cudaMemcpy(ctx.buf.rows16, prep.rows16.data(),
                               prep.rows16.size() * sizeof(uint16_t),
@@ -1072,8 +1178,11 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
         // generate the alias rows + the per-combo transition table on
         // device, then free the generation inputs
         const double t0 = NowSecHost();
-        CUDA_CHECK(cudaMalloc(&ctx.buf.alias_rows,
-                              num_new * (prep.s_max + 1) * 18 * sizeof(uint32_t)));
+        const bool filtered = prep.filter_dup;
+        const size_t alias_alloc =
+            num_new * (prep.s_max + 1) * (filtered ? kNumLast : 1) * 18 *
+            sizeof(uint32_t);
+        CUDA_CHECK(cudaMalloc(&ctx.buf.alias_rows, alias_alloc));
         CUDA_CHECK(cudaMalloc(&ctx.buf.trans, num_new * 18 * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&ctx.buf.new_of_old, combos * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemcpy(ctx.buf.new_of_old, prep.new_of_old.data(),
@@ -1083,17 +1192,33 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
         CUDA_CHECK(cudaMemcpy(ctx.buf.old_of_new, prep.old_of_new.data(),
                               num_new * sizeof(uint32_t),
                               cudaMemcpyHostToDevice));
+        if (filtered) {
+            CUDA_CHECK(cudaMalloc(&ctx.buf.rows16_f,
+                                  prep.rows16_f.size() * sizeof(uint16_t)));
+            CUDA_CHECK(cudaMemcpy(ctx.buf.rows16_f, prep.rows16_f.data(),
+                                  prep.rows16_f.size() * sizeof(uint16_t),
+                                  cudaMemcpyHostToDevice));
+        }
         FillParams(ctx.params, prep, config, ctx.buf, region_bits);
         {
             KernelParams gen_params = ctx.params;
             gen_params.k0 = 0;
             gen_params.k1 = 0;
-            GenAliasKernel<<<ctx.num_blocks, kBlockDim>>>(gen_params);
+            if (filtered) {
+                GenAliasFilteredKernel<<<ctx.num_blocks, kBlockDim>>>(gen_params);
+            } else {
+                GenAliasKernel<<<ctx.num_blocks, kBlockDim>>>(gen_params);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaFree(ctx.buf.rows16));
-        ctx.buf.rows16 = nullptr;
+        if (filtered) {
+            CUDA_CHECK(cudaFree(ctx.buf.rows16_f));
+            ctx.buf.rows16_f = nullptr;
+        } else {
+            CUDA_CHECK(cudaFree(ctx.buf.rows16));
+            ctx.buf.rows16 = nullptr;
+        }
         CUDA_CHECK(cudaFree(ctx.buf.slot_move));
         ctx.buf.slot_move = nullptr;
         CUDA_CHECK(cudaFree(ctx.buf.slot_image));
@@ -1105,7 +1230,8 @@ void InitDevice(DeviceContext& ctx, int device, const Prep& prep,
         CUDA_CHECK(cudaFree(ctx.buf.old_of_new));
         ctx.buf.old_of_new = nullptr;
         LOG_ALL("run: alias tables generated on device", device, "in",
-                NowSecHost() - t0, "s (", alias_bytes / (1024 * 1024), "MiB )");
+                NowSecHost() - t0, "s (", alias_alloc / (1024 * 1024),
+                "MiB )");
     }
 
     CUDA_CHECK(cudaMalloc(&ctx.buf.bitmap, ctx.bitmap_bytes));
@@ -1136,6 +1262,9 @@ void FreeDevice(DeviceContext& ctx, bool is_primary) {
     }
     if (ctx.buf.rows16 != nullptr) {
         CUDA_CHECK(cudaFree(ctx.buf.rows16));
+    }
+    if (ctx.buf.rows16_f != nullptr) {
+        CUDA_CHECK(cudaFree(ctx.buf.rows16_f));
     }
     if (ctx.buf.rows32 != nullptr) {
         CUDA_CHECK(cudaFree(ctx.buf.rows32));
@@ -1332,9 +1461,14 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         LOG_CRITICAL("fused sampling needs the rows prep table (it is "
                      "repackaged into the fused rows on device)");
     }
-    if (config.mode == kModeAlias && prep.rows16.empty()) {
+    if (config.mode == kModeAlias && prep.rows16.empty() &&
+        !prep.filter_dup) {
         LOG_CRITICAL("alias sampling needs the rows prep table (the alias "
                      "rows are built from its cums on device)");
+    }
+    if (config.mode == kModeAlias && prep.filter_dup &&
+        prep.rows16_f.empty()) {
+        LOG_CRITICAL("filtered alias sampling needs the rows16_f prep table");
     }
     if (config.interleave != 1 && config.interleave != 2 &&
         config.interleave != 4 && config.interleave != 8) {

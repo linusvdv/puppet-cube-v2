@@ -41,6 +41,7 @@ add_executable(edge_cov
     ${SOLVER_DIR}/logger.cpp
     ${SOLVER_DIR}/rotation.cpp
     ${SOLVER_DIR}/corner.cpp
+    ${SOLVER_DIR}/duplicate_rotations.cpp
 )
 
 target_include_directories(edge_cov PRIVATE

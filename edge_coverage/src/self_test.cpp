@@ -12,6 +12,8 @@
 #include "utils.hpp"
 #include "walk.hpp"
 
+#include "duplicate_rotations.hpp"
+
 namespace edgecov {
 
 namespace {
@@ -53,8 +55,11 @@ bool FindXPrime(uint32_t& x_slot, uint8_t& x_sym, int depth) {
 
 // enumerates ALL walk_len-move walks from solved and counts the end edge
 // states of those ending at X' (the ground truth the sampler must
-// reproduce); also returns the total path count (== C[solved][s_max])
+// reproduce); also returns the total path count (== C[solved][s_max]).
+// filter_dup: only the paths with no adjacent DuplicateRotations pair are
+// counted (the ground truth of the clean measure, == F[solved][s_max]).
 void EnumerateWalks(uint32_t x_slot, uint8_t x_sym, int walk_len,
+                    bool filter_dup,
                     std::unordered_map<uint64_t, uint64_t>& counts,
                     uint64_t& total_paths, uint64_t& parity_violations) {
     counts.clear();
@@ -82,14 +87,26 @@ void EnumerateWalks(uint32_t x_slot, uint8_t x_sym, int walk_len,
         Level& cur = stack[depth];
         if (depth == walk_len) {
             if (cur.slot == x_slot && cur.sym == x_sym) {
-                total_paths++;
-                uint32_t parity = 0;
-                const uint64_t idx = EncodeEdges(cur.e, &parity);
-                counts[idx]++;
-                const int face = std::count_if(moves, moves + walk_len,
-                                               [](uint8_t r) { return r < 12; });
-                if (parity != uint32_t(face & 1)) {
-                    parity_violations++;
+                bool clean = true;
+                if (filter_dup) {
+                    for (int i = 1; i < walk_len; i++) {
+                        if (DuplicateRotations::IsDuplicate(moves[i - 1],
+                                                            moves[i])) {
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+                if (clean) {
+                    total_paths++;
+                    uint32_t parity = 0;
+                    const uint64_t idx = EncodeEdges(cur.e, &parity);
+                    counts[idx]++;
+                    const int face = std::count_if(moves, moves + walk_len,
+                                                   [](uint8_t r) { return r < 12; });
+                    if (parity != uint32_t(face & 1)) {
+                        parity_violations++;
+                    }
                 }
             }
             depth--;
@@ -118,12 +135,16 @@ void EnumerateWalks(uint32_t x_slot, uint8_t x_sym, int walk_len,
 }  // namespace
 
 
-int RunSelfTest(int mode, uint64_t samples) {
+int RunSelfTest(int mode, uint64_t samples, bool filter_dup) {
     const double t0 = [] {
         return std::chrono::duration<double>(
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }();
+    if (filter_dup) {
+        DuplicateRotations::Initialize();
+        mode = kModeAlias;  // the filtered tables exist for alias only
+    }
 
     // ==================== the small case ====================
     // X' at corner distance 3 from solved, slack 2 -> 5-move walks
@@ -141,11 +162,14 @@ int RunSelfTest(int mode, uint64_t samples) {
     prep_config.x_slot = x_slot;
     prep_config.x_sym = x_sym;
     prep_config.s_max = kSMax;
-    prep_config.build_rows = mode == kModeRows16 || mode == kModeRows32 ||
-                             mode == kModeFused || mode == kModeAlias;
+    prep_config.build_rows = !filter_dup && (mode == kModeRows16 ||
+                                             mode == kModeRows32 ||
+                                             mode == kModeFused ||
+                                             mode == kModeAlias);
     prep_config.build_c_float = mode == kModeNaive;
     prep_config.row_bits = mode == kModeRows32 ? 32 : 16;
     prep_config.keep_double_c = true;
+    prep_config.filter_dup = filter_dup;
     Prep prep;
     BuildPrep(prep, prep_config);
     if (prep.dist_solved != kDepth) {
@@ -155,25 +179,36 @@ int RunSelfTest(int mode, uint64_t samples) {
     if (prep.c_solved[kSMax] <= 0) {
         LOG_CRITICAL("self test: X' has no", kWalkLen, "move walks - pick another");
     }
+    if (filter_dup && prep.f_solved[kSMax] <= 0) {
+        LOG_CRITICAL("self test: X' has no CLEAN", kWalkLen,
+                     "move walks - pick another");
+    }
 
     // ==================== the full enumeration ====================
     std::unordered_map<uint64_t, uint64_t> exact;
     uint64_t total_paths = 0;
     uint64_t parity_violations = 0;
-    EnumerateWalks(x_slot, x_sym, kWalkLen, exact, total_paths, parity_violations);
-    LOG_ALL("self test: enumerated", total_paths, "walks of length", kWalkLen,
+    EnumerateWalks(x_slot, x_sym, kWalkLen, filter_dup, exact, total_paths,
+                   parity_violations);
+    LOG_ALL("self test: enumerated", total_paths, filter_dup ? "CLEAN" : "",
+            "walks of length", kWalkLen,
             "to X' = (", x_slot, ",", int(x_sym), ") over", exact.size(),
             "distinct edge states - parity violations:", parity_violations);
     if (parity_violations != 0) {
         LOG_CRITICAL("self test: the enumeration itself violates the parity");
     }
-    // the integer identity: the DP's C[solved][s_max] must equal the
-    // enumerated path count exactly (both far below 2^53)
-    if (double(total_paths) != prep.c_solved[kSMax]) {
-        LOG_CRITICAL("self test: C[solved][", kSMax, "] =", prep.c_solved[kSMax],
-                     "but the enumeration found", total_paths, "paths");
+    // the integer identity: the DP's start count must equal the enumerated
+    // path count exactly (both far below 2^53) - C for the unfiltered
+    // modes, F for the filtered one
+    const double dp_start = filter_dup ? prep.f_solved[kSMax]
+                                       : prep.c_solved[kSMax];
+    if (double(total_paths) != dp_start) {
+        LOG_CRITICAL("self test:", filter_dup ? "F" : "C", "[solved][", kSMax,
+                     "] =", dp_start, "but the enumeration found", total_paths,
+                     "paths");
     }
-    LOG_ALL("self test: C[solved][", kSMax, "] matches the enumeration exactly");
+    LOG_ALL("self test:", filter_dup ? "F" : "C", "[solved][", kSMax,
+            "] matches the enumeration exactly");
 
     // ==================== the sampler (walk dump) ====================
     const std::string dump_path =
@@ -273,7 +308,8 @@ int RunSelfTest(int mode, uint64_t samples) {
         LOG_CRITICAL("self test FAILED: the sampled distribution deviates "
                      "from the enumerated one");
     }
-    LOG_ALL("self test PASSED (mode", mode, "-", samples, "walks,",
+    LOG_ALL("self test PASSED (mode", mode, filter_dup ? "filter_dup" : "",
+            "-", samples, "walks,",
             (std::chrono::duration<double>(std::chrono::steady_clock::now()
                                                .time_since_epoch())
                  .count() -

@@ -36,6 +36,8 @@ struct Args {
     int interleave = 4;
     bool early_marks = true;
     bool permute_index = false;
+    bool filter_dup = false;  // the duplicate-rotation filtered measure
+
     uint64_t checkpoint_base = 1000000ULL;
     int num_devices = 0;  // 0 = all gpus
     std::string dump_walks_path;
@@ -74,6 +76,17 @@ void PrintHelp() {
         "  --no_early_marks       disable marking states when a walk passes X\n"
         "                         before the final move (default: on - each such\n"
         "                         visit is a free <=walk_len witness)\n"
+        "  --filter_dup           sample uniformly from the paths with NO adjacent\n"
+        "                         DuplicateRotations pair (the 'clean' measure):\n"
+        "                         the shallow/free end states lose most of their\n"
+        "                         reordering multiplicity (measured: 95.4% of\n"
+        "                         unfiltered walks contain a dup pair), the deep\n"
+        "                         tail gains (d30 mass x1.9 measured) - flatter\n"
+        "                         coverage per walk. ALIAS MODE ONLY; the alias\n"
+        "                         rows grow 19x (last-move tracked, ~900 MB on\n"
+        "                         device) and drop out of L2 - expect ~2-3x\n"
+        "                         slower walks and a proportionally higher\n"
+        "                         distinct-per-walk on the tail\n"
         "  --permute_index <b>    idx' = idx * 15485863 % N for the region test (default 0)\n"
         "  --checkpoint_base <n>  first checkpoint walk count, then doubling (default 1e6)\n"
         "  --devices <n>          number of gpus (0 = all, default 0)\n"
@@ -294,6 +307,8 @@ int main(int argc, char* argv[]) {
             args.interleave = int(value);
         } else if (opt == "--no_early_marks") {
             args.early_marks = false;
+        } else if (opt == "--filter_dup") {
+            args.filter_dup = true;
         } else if (opt == "--permute_index") {
             uint64_t value = 0;
             if (!ParseUint64(need_value("--permute_index"), value)) {
@@ -354,18 +369,19 @@ int main(int argc, char* argv[]) {
     }
 
     if (args.self_test) {
-        const int mode = args.sampling == 1    ? edgecov::kModeNaive
-                         : args.sampling == 2  ? edgecov::kModeFused
-                         : args.sampling == 3  ? edgecov::kModeAlias
-                         : args.row_bits == 16 ? edgecov::kModeRows16
-                                               : edgecov::kModeRows32;
+        const int mode = args.filter_dup ? edgecov::kModeAlias
+                        : args.sampling == 1    ? edgecov::kModeNaive
+                        : args.sampling == 2    ? edgecov::kModeFused
+                        : args.sampling == 3    ? edgecov::kModeAlias
+                        : args.row_bits == 16   ? edgecov::kModeRows16
+                                                : edgecov::kModeRows32;
         const uint64_t samples =
             std::clamp<uint64_t>(args.k, 100000ULL, 2000000ULL);
         if (samples != args.k) {
             LOG_WARNING("--self_test clamps the sample count to [1e5, 2e6]:",
                         samples);
         }
-        return edgecov::RunSelfTest(mode, samples);
+        return edgecov::RunSelfTest(mode, samples, args.filter_dup);
     }
 
     // ==================== the prep (build or cache) ====================
@@ -381,9 +397,13 @@ int main(int argc, char* argv[]) {
     prep_config.x_slot = args.x_slot;
     prep_config.x_sym = args.x_sym;
     prep_config.s_max = args.s_max;
-    prep_config.build_rows = args.sampling != 1;  // rows16/rows32/fused
+    prep_config.build_rows = args.sampling != 1 && !args.filter_dup;
     prep_config.build_c_float = args.sampling == 1;
     prep_config.row_bits = args.row_bits;
+    prep_config.filter_dup = args.filter_dup;
+    if (args.filter_dup && args.sampling != 3) {
+        LOG_CRITICAL("--filter_dup supports --sampling alias only");
+    }
 
     std::string cache_path = args.prep_cache;  // "" = default location, "none" = off
     if (cache_path.empty()) {
@@ -391,8 +411,11 @@ int main(int argc, char* argv[]) {
         cache_path = Settings::GetRootPath() + "edge_coverage/cache/prep_" +
                      std::to_string(args.x_slot) + "_" + std::to_string(int(args.x_sym)) +
                      "_s" + std::to_string(args.s_max) + "_" +
-                     (args.sampling == 1 ? "cfloat"
-                                         : (args.row_bits == 16 ? "rows16" : "rows32")) +
+                     (args.filter_dup
+                          ? "frows16"
+                          : (args.sampling == 1
+                                 ? "cfloat"
+                                 : (args.row_bits == 16 ? "rows16" : "rows32"))) +
                      ".bin";
     } else if (cache_path == "none") {
         cache_path = "";
@@ -419,6 +442,13 @@ int main(int argc, char* argv[]) {
     }
     LOG_ALL("run: X = (", args.x_slot, ",", int(args.x_sym), ") - parity",
             int(prep.parity_x), "- C[solved][s_max]", prep.c_solved[args.s_max]);
+    if (prep.filter_dup) {
+        LOG_ALL("run: clean measure - F[solved][s_max]",
+                prep.f_solved[args.s_max], "(",
+                100.0 * prep.f_solved[args.s_max] /
+                    std::max(prep.c_solved[args.s_max], 1e-300),
+                "% of the paths)");
+    }
 
     if (!args.dump_descent_path.empty()) {
         SaveFileAtomic("descent dump", args.dump_descent_path,

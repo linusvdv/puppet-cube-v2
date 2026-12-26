@@ -13,6 +13,8 @@
 #include "piece_geometry.hpp"
 #include "utils.hpp"
 
+#include "duplicate_rotations.hpp"
+
 namespace edgecov {
 
 uint8_t em[kNumRot][24];
@@ -217,6 +219,148 @@ bool IsLiveCombo(uint32_t slot, uint8_t sym) {
 }
 
 
+// ==================== the duplicate-filtered DP ====================
+// F[v][s][L] = # CLEAN paths of length dist[v] + s from v to X whose first
+// move is not a DuplicateRotations pair with L (L = kLastNone: no previous
+// move, no restriction). The walk samples from the masked conditionals, so
+// the end-state measure is uniform over clean paths - the head-deflating,
+// tail-boosting twin of the unfiltered measure (see the depth probe notes).
+//
+// Runs over the USABLE combos only (the renumbering is already built - the
+// filtered mode skips the raw rows16 entirely): a successor u of a usable v
+// with a valid remaining slack is always usable itself (the walk invariant
+// dist(solved,u) + dist(u,X) + t <= walk_len), so skipping kNotUsable
+// successors only zeroes rows no walk can reach. The row weights
+// w[rot] = F[u][t][rot] do NOT depend on L - only the mask does - so one
+// weight vector per (v, s) serves all 19 rows.
+//
+// The walk can never enter a zero-total row: it steps into (u, t, rot)
+// only when w[rot] = F[u][t][rot] > 0 was the sampled weight, and that F
+// IS the row's total. The start row (solved, s_max, kLastNone) is checked
+// by the caller (f_solved).
+void BuildFilteredRows(Prep& prep) {
+    const double t0 = NowSec();
+    DuplicateRotations::Initialize();
+
+    const uint32_t num_new = prep.num_usable;
+    const int s_max = prep.s_max;
+    const uint32_t x_nu = prep.new_of_old[ComboIndex(prep.x_slot, prep.x_sym)];
+
+    // dup_mask[L][rot]: L = kLastNone masks nothing
+    bool dup_mask[kNumLast][kNumRot] = {};
+    for (int l = 0; l < kNumRot; l++) {
+        for (int r = 0; r < kNumRot; r++) {
+            dup_mask[l][r] = DuplicateRotations::IsDuplicate(uint8_t(l),
+                                                             uint8_t(r));
+        }
+    }
+
+    // the usable combos bucketed by their distance to X (the DP order)
+    std::vector<std::vector<uint32_t>> levels(size_t(prep.max_level) + 1);
+    for (uint32_t nu = 0; nu < num_new; nu++) {
+        const uint32_t old = prep.old_of_new[nu];
+        levels[prep.dist[old]].push_back(nu);
+    }
+
+    // F[(s * num_new + nu) * kNumLast + L]
+    std::vector<double> f(size_t(s_max + 1) * num_new * kNumLast, 0.0);
+    prep.rows16_f.assign(size_t(num_new) * (s_max + 1) * kNumLast * 18, 0);
+
+    std::atomic<uint64_t> zr_moves{0};
+    for (int s = 0; s <= s_max; s++) {
+        for (int d = 0; d <= prep.max_level; d++) {
+            const auto& lvl = levels[size_t(d)];
+            ParallelFor(lvl.size(), 4096, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t i = lo; i < hi; i++) {
+                    const uint32_t nu = lvl[i];
+                    const uint32_t old = prep.old_of_new[nu];
+                    const uint32_t slot = old / corner::kNumSym;
+                    const uint8_t sym = uint8_t(old % corner::kNumSym);
+                    if (s == 0 && nu == x_nu) {
+                        // the empty path base: clean for every L
+                        for (int l = 0; l < kNumLast; l++) {
+                            f[(size_t(0) * num_new + nu) * kNumLast + l] = 1.0;
+                        }
+                        continue;
+                    }
+                    // the shared weights: w[rot] = F[u][t][rot]
+                    double w[kNumRot] = {};
+                    for (int rot = 0; rot < kNumRot; rot++) {
+                        uint32_t nslot = slot;
+                        uint8_t nsym = sym;
+                        if (!corner::Rotate(nslot, nsym, uint8_t(rot))) {
+                            continue;
+                        }
+                        const uint32_t nold = nslot * corner::kNumSym + nsym;
+                        const uint32_t nu2 = prep.new_of_old[nold];
+                        if (nu2 == kNotUsable) {
+                            continue;  // no walk from here reaches it
+                        }
+                        const int t = s - (1 + int(prep.dist[nold]) - d);
+                        if (t < 0) {
+                            continue;
+                        }
+                        w[rot] =
+                            f[(size_t(t) * num_new + nu2) * kNumLast + rot];
+                    }
+                    // the 19 masked rows
+                    for (int l = 0; l < kNumLast; l++) {
+                        double total = 0;
+                        for (int rot = 0; rot < kNumRot; rot++) {
+                            if (!dup_mask[l][rot]) {
+                                total += w[rot];
+                            }
+                        }
+                        f[(size_t(s) * num_new + nu) * kNumLast + l] = total;
+                        if (total <= 0) {
+                            continue;  // never entered (the w > 0 argument)
+                        }
+                        double acc = 0;
+                        uint32_t q_prev = 0;
+                        const size_t base =
+                            ((size_t(nu) * size_t(s_max + 1) + size_t(s)) *
+                                 kNumLast +
+                             size_t(l)) *
+                            18;
+                        for (int m = 0; m < kNumRot; m++) {
+                            if (!dup_mask[l][m]) {
+                                acc += w[m];
+                            }
+                            const uint32_t q = uint32_t(
+                                std::lround(acc * 65535.0 / total));
+                            prep.rows16_f[base + m] =
+                                uint16_t(std::min(q, 65535u));
+                            if (w[m] > 0 && !dup_mask[l][m] && q == q_prev) {
+                                zr_moves.fetch_add(1,
+                                                   std::memory_order_relaxed);
+                            }
+                            q_prev = q;
+                        }
+                        prep.rows16_f[base + 17] = 65535;
+                    }
+                }
+            });
+        }
+    }
+
+    const uint32_t solved_nu = prep.new_of_old[ComboIndex(0, 0)];
+    for (int s = 0; s <= s_max; s++) {
+        prep.f_solved[s] = f[(size_t(s) * num_new + solved_nu) * kNumLast +
+                             kLastNone];
+        LOG_ALL("prep: F[solved][", s, "] =", prep.f_solved[s], "of C[solved][",
+                s, "] =", prep.c_solved[s]);
+    }
+    prep.zero_rounded_moves = uint32_t(zr_moves.load());
+    LOG_ALL("prep: filtered dp done in", NowSec() - t0, "s -",
+            uint64_t(num_new) * (s_max + 1) * kNumLast * 18 * 2 / (1024 * 1024),
+            "MiB rows16_f - clean fraction at s_max:",
+            prep.c_solved[s_max] > 0
+                ? prep.f_solved[s_max] / prep.c_solved[s_max]
+                : 0.0,
+            "- zero-rounded moves:", prep.zero_rounded_moves);
+}
+
+
 void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
     const double t0 = NowSec();
     prep = Prep{};
@@ -226,6 +370,13 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
 
     if (config.s_max < 0 || config.s_max > 7) {
         LOG_CRITICAL("s_max must be 0..7, got", config.s_max);
+    }
+    if (config.filter_dup && config.build_rows) {
+        LOG_CRITICAL("filter_dup builds rows16_f (new space) instead of the "
+                     "raw rows16 - do not also set build_rows");
+    }
+    if (config.filter_dup && config.build_c_float) {
+        LOG_CRITICAL("filter_dup supports the alias sampling mode only");
     }
     if (config.x_slot >= corner::kNumSlots || config.x_sym >= corner::kNumSym) {
         LOG_CRITICAL("X out of range:", config.x_slot, config.x_sym);
@@ -449,6 +600,18 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
                 "- worst per-row relative loss:", prep.zero_rounded_mass);
     }
     BuildRenumbering(prep);
+
+    if (config.filter_dup) {
+        prep.filter_dup = true;
+        BuildFilteredRows(prep);
+        if (require_paths && prep.f_solved[config.s_max] <= 0) {
+            LOG_CRITICAL("F[solved][", config.s_max,
+                          "] = 0 - every", prep.dist_solved + config.s_max,
+                          "move walk to X contains an adjacent duplicate "
+                          "rotation pair; the clean measure is empty at this "
+                          "walk length");
+        }
+    }
     LOG_ALL("prep: done in", NowSec() - t0, "s");
 }
 
@@ -457,7 +620,9 @@ void BuildPrep(Prep& prep, const PrepConfig& config, bool require_paths) {
 
 namespace {
 constexpr char kCacheMagic[4] = {'E', 'C', 'P', 'C'};
-constexpr uint32_t kCacheVersion = 1;
+// v2: the duplicate-filtered preps (reserved = the filter flag, flags bit 3
+// = rows16_f, scalars gain f_solved[8]); v1 files simply regenerate
+constexpr uint32_t kCacheVersion = 2;
 
 struct CacheHeader {
     char magic[4];
@@ -465,8 +630,8 @@ struct CacheHeader {
     uint32_t x_slot;
     uint32_t x_sym;
     int32_t s_max;
-    uint32_t flags;  // bit0: c_float, bit1: rows16, bit2: rows32
-    uint32_t reserved;
+    uint32_t flags;  // bit0: c_float, bit1: rows16, bit2: rows32, bit3: rows16_f
+    uint32_t reserved;  // 0 = unfiltered, 1 = filter_dup
 };
 
 uint32_t CacheFlags(const PrepConfig& config) {
@@ -479,6 +644,9 @@ uint32_t CacheFlags(const PrepConfig& config) {
     }
     if (config.build_rows && config.row_bits == 32) {
         flags |= 4u;
+    }
+    if (config.filter_dup) {
+        flags |= 8u;
     }
     return flags;
 }
@@ -499,7 +667,8 @@ bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path
         if (std::memcmp(header.magic, kCacheMagic, 4) != 0 ||
             header.version != kCacheVersion || header.x_slot != config.x_slot ||
             header.x_sym != config.x_sym || header.s_max != config.s_max ||
-            header.flags != CacheFlags(config)) {
+            header.flags != CacheFlags(config) ||
+            header.reserved != (config.filter_dup ? 1u : 0u)) {
             break;
         }
         // the scalars (always stored)
@@ -510,6 +679,7 @@ bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path
             uint32_t parity_x;
             uint32_t descent_len;
             double c_solved[8];
+            double f_solved[8];
         } scalars{};
         if (std::fread(&scalars, sizeof(scalars), 1, file) != 1) {
             break;
@@ -544,6 +714,11 @@ bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path
                 break;
             }
         }
+        if (header.flags & 8u) {
+            // the renumbering is rebuilt below (never cached), so num_usable
+            // is known by then - read rows16_f after BuildRenumbering
+            prep.filter_dup = true;
+        }
         prep.dist_solved = scalars.dist_solved;
         prep.max_level = scalars.max_level;
         prep.visited = scalars.visited;
@@ -555,15 +730,28 @@ bool LoadPrepCache(Prep& prep, const PrepConfig& config, const std::string& path
         }
         for (int s = 0; s <= config.s_max; s++) {
             prep.c_solved[s] = scalars.c_solved[s];
+            prep.f_solved[s] = scalars.f_solved[s];
         }
         ok = true;
     } while (false);
-    std::fclose(file);
     if (ok) {
         // the renumbering is derived data (a BFS from solved + the dist
         // filter) - never cached, always rebuilt on load
         BuildRenumbering(prep);
+        if (prep.filter_dup) {
+            // rows16_f is in the renumbered space, so its size is only
+            // known after the renumbering - read it while the file is
+            // still open
+            const size_t count = size_t(prep.num_usable) * (prep.s_max + 1) *
+                                 kNumLast * 18;
+            prep.rows16_f.resize(count);
+            if (std::fread(prep.rows16_f.data(), sizeof(uint16_t), count,
+                           file) != count) {
+                ok = false;
+            }
+        }
     }
+    std::fclose(file);
     return ok;
 }
 
@@ -585,6 +773,10 @@ void SavePrepCache(const Prep& prep, const std::string& path) {
         if (!prep.rows32.empty()) {
             header.flags |= 4u;
         }
+        if (!prep.rows16_f.empty()) {
+            header.flags |= 8u;
+        }
+        header.reserved = prep.filter_dup ? 1u : 0u;
         if (std::fwrite(&header, sizeof(header), 1, file) != 1) {
             return false;
         }
@@ -595,6 +787,7 @@ void SavePrepCache(const Prep& prep, const std::string& path) {
             uint32_t parity_x;
             uint32_t descent_len;
             double c_solved[8];
+            double f_solved[8];
         } scalars{};
         scalars.dist_solved = prep.dist_solved;
         scalars.max_level = prep.max_level;
@@ -603,6 +796,7 @@ void SavePrepCache(const Prep& prep, const std::string& path) {
         scalars.descent_len = uint32_t(prep.descent.size());
         for (int s = 0; s < 8; s++) {
             scalars.c_solved[s] = s <= prep.s_max ? prep.c_solved[s] : 0.0;
+            scalars.f_solved[s] = s <= prep.s_max ? prep.f_solved[s] : 0.0;
         }
         if (std::fwrite(&scalars, sizeof(scalars), 1, file) != 1) {
             return false;
@@ -628,6 +822,13 @@ void SavePrepCache(const Prep& prep, const std::string& path) {
         }
         if (std::fwrite(prep.descent.data(), 1, prep.descent.size(), file) !=
             prep.descent.size()) {
+            return false;
+        }
+        // rows16_f goes LAST: its size is only known after the load-side
+        // renumbering rebuild, so the reader picks it up after the descent
+        if (!prep.rows16_f.empty() &&
+            std::fwrite(prep.rows16_f.data(), sizeof(uint16_t),
+                        prep.rows16_f.size(), file) != prep.rows16_f.size()) {
             return false;
         }
         return true;
