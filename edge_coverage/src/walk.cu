@@ -942,15 +942,18 @@ __global__ void PopcountKernel(const unsigned long long* bitmap, size_t words,
 // collects the unset bits of a (merged) bitmap as idx values, in arbitrary
 // order - the --solve_tail trigger's collector. The caller passes the
 // exact expected count (region_bits - distinct, both known) and the buffer
-// is sized for it, so no cap is needed.
+// is sized for it. `count` doubles as the GLOBAL write cursor (the caller
+// memsets it to 0): atomicAdd returns the old value = the unique output
+// slot. NOTE: this replaced a per-block __shared__ cursor - block-LOCAL,
+// so every block that found bits wrote out[0], out[1], ... with its own
+// counter and the blocks raced; only the last writer of each slot
+// survived while the summed count stayed correct, so the host's
+// got == expected check passed on a corrupted list. cap guards the buffer
+// if the bitmap ever disagrees with the expected count.
 __global__ void CollectUnhitKernel(const unsigned long long* bitmap,
-                                   size_t words, unsigned long long* out,
+                                   size_t words, unsigned long long cap,
+                                   unsigned long long* out,
                                    unsigned long long* count) {
-    __shared__ unsigned long long sh;
-    if (threadIdx.x == 0) {
-        sh = 0;
-    }
-    __syncthreads();
     const size_t stride = size_t(gridDim.x) * blockDim.x;
     for (size_t w = size_t(blockIdx.x) * blockDim.x + threadIdx.x; w < words;
          w += stride) {
@@ -958,12 +961,11 @@ __global__ void CollectUnhitKernel(const unsigned long long* bitmap,
         while (zeros != 0) {
             const int pos = __ffsll(zeros) - 1;
             zeros &= zeros - 1;
-            out[atomicAdd(&sh, 1ULL)] = w * 64 + static_cast<unsigned long long>(pos);
+            const unsigned long long i = atomicAdd(count, 1ULL);
+            if (i < cap) {
+                out[i] = w * 64 + static_cast<unsigned long long>(pos);
+            }
         }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0 && sh != 0) {
-        atomicAdd(count, sh);
     }
 }
 
@@ -1445,8 +1447,8 @@ std::vector<uint64_t> CollectUnhit(DeviceContext& primary, uint64_t count) {
     const size_t words = primary.bitmap_bytes / 8;
     const int blocks = std::max(1, int(std::min<size_t>(words / (kBlockDim * 4),
                                                          4 * primary.num_blocks)));
-    CollectUnhitKernel<<<blocks, kBlockDim>>>(primary.buf.bitmap, words, out,
-                                              dev_count);
+    CollectUnhitKernel<<<blocks, kBlockDim>>>(primary.buf.bitmap, words, count,
+                                              out, dev_count);
     CUDA_CHECK(cudaGetLastError());
     unsigned long long got = 0;
     CUDA_CHECK(cudaMemcpy(&got, dev_count, sizeof(got),
@@ -1458,6 +1460,13 @@ std::vector<uint64_t> CollectUnhit(DeviceContext& primary, uint64_t count) {
                           cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaFree(out));
     CUDA_CHECK(cudaFree(dev_count));
+    // regression guard for the collection race this fixed: unset bitmap
+    // positions are pairwise distinct, so duplicates in the list mean the
+    // write cursor raced again (the racy list was 1 real idx + 68 zeros)
+    std::sort(idxs.begin(), idxs.end());
+    if (std::adjacent_find(idxs.begin(), idxs.end()) != idxs.end()) {
+        LOG_CRITICAL("collected unhit list contains duplicate idx values");
+    }
     return idxs;
 }
 
@@ -1782,7 +1791,6 @@ std::vector<uint64_t> RunSampling(const Prep& prep, const RunConfig& config) {
                     ") - raise --k, or the count has saturated (a floor:",
                     "hub-compatible states too deep for the walk length)");
     }
-    return tail_unhit;
 
     // ==================== the bitmap dump ====================
     // device 0's bitmap is the merged global bitmap after the loop
@@ -1809,6 +1817,7 @@ std::vector<uint64_t> RunSampling(const Prep& prep, const RunConfig& config) {
     for (int g = 0; g < num_devices; g++) {
         FreeDevice(devices[size_t(g)], g == 0);
     }
+    return tail_unhit;
 }
 
 }  // namespace edgecov
