@@ -13,12 +13,9 @@
 #include "prep.hpp"
 #include "self_test.hpp"
 #include "settings.hpp"
+#include "solve_tail.hpp"
 #include "utils.hpp"
 #include "walk.hpp"
-
-// the one Settings member the reused solver sources need (utils.hpp's
-// GetFilePath reads it); settings.cpp itself is not linked into this tool
-std::string Settings::root_path;
 
 namespace {
 
@@ -47,6 +44,12 @@ struct Args {
     std::string prep_cache;  // "" disables; default <root>/edge_coverage/cache/...
     bool check_x = false;
     bool self_test = false;
+    double sync_period = 300.0;  // the sync/merge cadence in seconds
+    uint64_t solve_tail = 0;     // stop + solve exactly when unhit <= this
+    std::string out_path;        // the tail results file ("" = stdout only)
+    std::string solve_bitmap;    // offline mode: solve a bitmap file's unhit
+    int64_t n = -1;              // offline mode: solve at most the first n
+    uint64_t skip = 0;           // offline mode: skip the first s unhit
 };
 
 
@@ -94,6 +97,29 @@ void PrintHelp() {
         "  --dump_bitmap <f>      write the raw bitmap after the run\n"
         "  --dump_descent <f>     write the solved -> X descent move list\n"
         "  --prep_cache <f>       prep cache file ('' = the default location, 'none' disables)\n"
+        "  --sync_period <s>      the sync/merge cadence in seconds (default\n"
+        "                         300; the multi-gpu bitmaps merge and the\n"
+        "                         unhit count is checked each segment; 0 =\n"
+        "                         only the geometric checkpoints)\n"
+        "  --solve_tail <n>       stop the walk at the first sync where the\n"
+        "                         unhit count is <= n and solve the remaining\n"
+        "                         positions EXACTLY, in-process (the single\n"
+        "                         executable end-to-end: no bitmap file, no\n"
+        "                         separate edge_search run). Direct runs solve\n"
+        "                         the unhit states of X's slot; hub runs\n"
+        "                         (--walk_len < 31, X at corner distance < 27)\n"
+        "                         derive them through the corner paths to the\n"
+        "                         distance-27 targets and solve the candidates.\n"
+        "                         Capped at 1e6\n"
+        "  --out <file>           append the tail's solve results to this file\n"
+        "  --solve_bitmap <f>     OFFLINE mode: no walking - scan a bitmap\n"
+        "                         file's unhit positions and solve them (the\n"
+        "                         same tail machinery; --n caps the solves,\n"
+        "                         --skip resumes). Needs the X/walk_len that\n"
+        "                         produced the bitmap\n"
+        "  --n <count>            offline mode: solve at most the first n unhit\n"
+        "                         (-1 = all)\n"
+        "  --skip <count>         offline mode: skip the first s unhit (resume)\n"
         "  --check_x              per-sym diagnostic for --x_slot, then exit\n"
         "  --self_test            small case validation (X' at dist 3, slack 2)\n"
         "  --root_path <path>     path to the puppet-cube-v2 repo root\n"
@@ -221,6 +247,114 @@ void RunCheckX(const Args& args, int s_max) {
     }
 }
 
+
+// yields the unhit idx values in ascending order from a raw bitmap file
+// (the fixed scanner: fully-set words skip in O(1) - the common case on a
+// dense bitmap; mirrors search_unhit.cpp)
+class UnhitScanner {
+public:
+    UnhitScanner(const std::string& path, uint64_t region_bits)
+        : file_(std::fopen(path.c_str(), "rb")), region_bits_(region_bits) {
+        if (!file_) {
+            LOG_CRITICAL("cannot open bitmap", path);
+        }
+    }
+    ~UnhitScanner() {
+        if (file_) {
+            std::fclose(file_);
+        }
+    }
+
+    bool Next(uint64_t& idx) {
+        for (;;) {
+            if (zeros_ == 0) {
+                if (!NextWord()) {
+                    return false;
+                }
+            }
+            const int pos = std::countr_zero(zeros_);
+            zeros_ &= zeros_ - 1;
+            idx = base_ + uint64_t(pos);
+            return true;
+        }
+    }
+
+private:
+    bool NextWord() {
+        for (;;) {
+            if (words_read_ * 64 >= region_bits_) {
+                return false;
+            }
+            uint64_t word = 0;
+            if (std::fread(&word, sizeof(uint64_t), 1, file_) != 1) {
+                return false;
+            }
+            base_ = words_read_ * 64;
+            words_read_++;
+            zeros_ = ~word;
+            if (zeros_ != 0) {
+                return true;
+            }
+        }
+    }
+
+    std::FILE* file_ = nullptr;
+    uint64_t region_bits_ = 0;
+    uint64_t words_read_ = 0;
+    uint64_t base_ = 0;
+    uint64_t zeros_ = 0;
+};
+
+
+// the OFFLINE tail: no walking - scan a bitmap file's unhit and solve them
+// (the same machinery the in-run --solve_tail trigger uses)
+int RunOfflineTail(const Args& args,
+                   const std::vector<std::string>& solver_args,
+                   const char* argv0) {
+    const uint64_t region_bits =
+        edgecov::kEdgeStates / uint64_t(args.region_div);
+    {
+        std::error_code ec;
+        const uintmax_t size = std::filesystem::file_size(args.solve_bitmap, ec);
+        if (ec || size != region_bits / 8) {
+            LOG_CRITICAL("bitmap size", ec ? 0 : uint64_t(size),
+                         "does not match region 1/", args.region_div, "(",
+                         region_bits / 8, "bytes expected)");
+        }
+    }
+    // the minimal prep: parity + distances only (no rows, no C tables)
+    edgecov::PrepConfig prep_config;
+    prep_config.x_slot = args.x_slot;
+    prep_config.x_sym = args.x_sym;
+    prep_config.s_max = 0;
+    prep_config.build_rows = false;
+    prep_config.build_c_float = false;
+    edgecov::Prep prep;
+    edgecov::BuildPrep(prep, prep_config, /*require_paths=*/false);
+
+    std::vector<uint64_t> unhit;
+    {
+        UnhitScanner scanner(args.solve_bitmap, region_bits);
+        uint64_t idx = 0;
+        uint64_t skipped = 0;
+        while (scanner.Next(idx)) {
+            if (skipped < args.skip) {
+                skipped++;
+                continue;
+            }
+            if (args.n >= 0 && int64_t(unhit.size()) >= args.n) {
+                break;
+            }
+            unhit.push_back(idx);
+        }
+        LOG_ALL("offline tail:", unhit.size(), "unhit positions selected",
+                "of the remaining (skipped", skipped, ")");
+    }
+    edgecov::RunSolveTail(prep, args.walk_len, args.region_div, unhit,
+                          solver_args, argv0, args.out_path);
+    return 0;
+}
+
 }  // namespace
 
 
@@ -228,6 +362,7 @@ int main(int argc, char* argv[]) {
     FixAllocatorThreshold();
     Args args;
     std::string root_path_override;
+    std::vector<std::string> solver_args;  // the passthrough (the tail)
 
     for (int i = 1; i < argc; i++) {
         const std::string opt = argv[i];
@@ -342,10 +477,41 @@ int main(int argc, char* argv[]) {
             args.check_x = true;
         } else if (opt == "--self_test") {
             args.self_test = true;
+        } else if (opt == "--sync_period") {
+            char* end = nullptr;
+            const double value = std::strtod(need_value("--sync_period"), &end);
+            if (end == nullptr || *end != '\0' || value < 0) {
+                LOG_CRITICAL("bad --sync_period");
+            }
+            args.sync_period = value;
+        } else if (opt == "--solve_tail") {
+            if (!ParseUint64(need_value("--solve_tail"), args.solve_tail)) {
+                LOG_CRITICAL("bad --solve_tail");
+            }
+            if (args.solve_tail > 1000000ULL) {
+                LOG_CRITICAL("--solve_tail is capped at 1e6 (got",
+                             args.solve_tail, ") - raise --k instead");
+            }
+        } else if (opt == "--out") {
+            args.out_path = need_value("--out");
+        } else if (opt == "--solve_bitmap") {
+            args.solve_bitmap = need_value("--solve_bitmap");
+        } else if (opt == "--n") {
+            uint64_t value = 0;
+            if (!ParseUint64(need_value("--n"), value)) {
+                LOG_CRITICAL("bad --n");
+            }
+            args.n = int64_t(value);
+        } else if (opt == "--skip") {
+            if (!ParseUint64(need_value("--skip"), args.skip)) {
+                LOG_CRITICAL("bad --skip");
+            }
         } else if (opt == "--root_path") {
             root_path_override = need_value("--root_path");
         } else {
-            LOG_WARNING("unrecognized option:", opt, "(see -h)");
+            // unknown tokens pass through to the solver's Settings (in
+            // order - option and value alike; the tail is the only consumer)
+            solver_args.push_back(opt);
         }
     }
 
@@ -382,6 +548,13 @@ int main(int argc, char* argv[]) {
                         samples);
         }
         return edgecov::RunSelfTest(mode, samples, args.filter_dup);
+    }
+
+    if (!args.solve_bitmap.empty()) {
+        if (args.n == 0) {
+            LOG_CRITICAL("--n 0 solves nothing");
+        }
+        return RunOfflineTail(args, solver_args, argv[0]);
     }
 
     // ==================== the prep (build or cache) ====================
@@ -482,6 +655,16 @@ int main(int argc, char* argv[]) {
     run_config.dump_walks_path = args.dump_walks_path;
     run_config.dump_walks_count = args.dump_walks_count;
     run_config.dump_bitmap_path = args.dump_bitmap_path;
-    edgecov::RunSampling(prep, run_config);
+    run_config.sync_period_s = args.sync_period;
+    run_config.solve_tail = args.solve_tail;
+    std::vector<uint64_t> tail = edgecov::RunSampling(prep, run_config);
+    if (!tail.empty()) {
+        edgecov::RunSolveTail(prep, args.walk_len, args.region_div, tail,
+                              solver_args, argv[0], args.out_path);
+    } else if (args.solve_tail > 0) {
+        LOG_WARNING("no tail triggered - either full coverage (see the",
+                    "run log) or k was reached with the unhit count still",
+                    "above --solve_tail");
+    }
     return 0;
 }

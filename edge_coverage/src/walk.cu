@@ -939,6 +939,35 @@ __global__ void PopcountKernel(const unsigned long long* bitmap, size_t words,
 }
 
 
+// collects the unset bits of a (merged) bitmap as idx values, in arbitrary
+// order - the --solve_tail trigger's collector. The caller passes the
+// exact expected count (region_bits - distinct, both known) and the buffer
+// is sized for it, so no cap is needed.
+__global__ void CollectUnhitKernel(const unsigned long long* bitmap,
+                                   size_t words, unsigned long long* out,
+                                   unsigned long long* count) {
+    __shared__ unsigned long long sh;
+    if (threadIdx.x == 0) {
+        sh = 0;
+    }
+    __syncthreads();
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t w = size_t(blockIdx.x) * blockDim.x + threadIdx.x; w < words;
+         w += stride) {
+        unsigned long long zeros = ~bitmap[w];
+        while (zeros != 0) {
+            const int pos = __ffsll(zeros) - 1;
+            zeros &= zeros - 1;
+            out[atomicAdd(&sh, 1ULL)] = w * 64 + static_cast<unsigned long long>(pos);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && sh != 0) {
+        atomicAdd(count, sh);
+    }
+}
+
+
 // ==================== host side ====================
 
 #define CUDA_CHECK(call)                                                    \
@@ -1400,6 +1429,38 @@ uint64_t PopcountBitmap(DeviceContext& ctx) {
     return uint64_t(out);
 }
 
+// the --solve_tail trigger's collector: the unhit idxs of the primary
+// (merged) bitmap, exact count known up front
+std::vector<uint64_t> CollectUnhit(DeviceContext& primary, uint64_t count) {
+    std::vector<uint64_t> idxs(count);
+    if (count == 0) {
+        return idxs;
+    }
+    CUDA_CHECK(cudaSetDevice(primary.device));
+    unsigned long long* out = nullptr;
+    unsigned long long* dev_count = nullptr;
+    CUDA_CHECK(cudaMalloc(&out, count * sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMalloc(&dev_count, sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMemset(dev_count, 0, sizeof(unsigned long long)));
+    const size_t words = primary.bitmap_bytes / 8;
+    const int blocks = std::max(1, int(std::min<size_t>(words / (kBlockDim * 4),
+                                                         4 * primary.num_blocks)));
+    CollectUnhitKernel<<<blocks, kBlockDim>>>(primary.buf.bitmap, words, out,
+                                              dev_count);
+    CUDA_CHECK(cudaGetLastError());
+    unsigned long long got = 0;
+    CUDA_CHECK(cudaMemcpy(&got, dev_count, sizeof(got),
+                          cudaMemcpyDeviceToHost));
+    if (got != count) {
+        LOG_CRITICAL("collected", uint64_t(got), "unhit, expected", count);
+    }
+    CUDA_CHECK(cudaMemcpy(idxs.data(), out, count * sizeof(uint64_t),
+                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(out));
+    CUDA_CHECK(cudaFree(dev_count));
+    return idxs;
+}
+
 
 template <int Mode>
 void RunDumpRangeTempl(DeviceContext& primary, const RunConfig& config,
@@ -1441,7 +1502,7 @@ void RunDumpRange(DeviceContext& primary, const RunConfig& config,
 }  // namespace
 
 
-void RunSampling(const Prep& prep, const RunConfig& config) {
+std::vector<uint64_t> RunSampling(const Prep& prep, const RunConfig& config) {
     // input validation (the prep scalars were checked when built)
     const uint64_t region_bits = kEdgeStates / uint64_t(config.region_div);
     if (region_bits == 0 || region_bits % 64 != 0) {
@@ -1546,10 +1607,28 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
     const double t_start = NowSecHost();
     uint64_t done = 0;
     uint64_t next_cp = config.checkpoint_base;
+    double rate = 0;  // walks/s, measured per segment (sizes the next one)
+    std::vector<uint64_t> tail_unhit;  // non-empty = the solve_tail trigger fired
+    bool full_coverage = false;
     while (done < config.k) {
-        uint64_t target = std::min(config.k, next_cp);
-        if (target == done) {  // checkpoint_base > k: still make progress
-            target = config.k;
+        // the segment: ~one sync period of walking (sized from the measured
+        // rate), snapped to the next geometric checkpoint while those are
+        // denser than the period - the doubling points stay exact in the
+        // log. sync_period 0 = only the geometric checkpoints.
+        uint64_t seg_walks =
+            config.sync_period_s <= 0
+                ? ~0ULL
+                : (rate > 0 ? uint64_t(rate * config.sync_period_s)
+                            : config.checkpoint_base);
+        if (config.sync_period_s > 0) {
+            seg_walks = std::max<uint64_t>(seg_walks, config.checkpoint_base);
+        }
+        uint64_t target = std::min(config.k, done + seg_walks);
+        if (target == done) {  // the rate roundoff: still make progress
+            target = std::min(config.k, done + config.checkpoint_base);
+        }
+        if (next_cp > done && next_cp <= target) {
+            target = next_cp;  // snap to the pending doubling point
         }
         const uint64_t prev = done;
         const double t_seg = NowSecHost();
@@ -1603,6 +1682,9 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
 
         const double seg = NowSecHost() - t_seg;
         const double total = NowSecHost() - t_start;
+        // unconditional: a tiny bootstrap segment must still report its
+        // (huge) rate, else the segments never grow past checkpoint_base
+        rate = double(done - prev) / std::max(seg, 1e-9);
         const double expected_distinct =
             double(region_bits) * (1.0 - std::exp(-double(merged.hits) /
                                                   double(region_bits)));
@@ -1616,7 +1698,24 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
                 "walks_per_s_segment", uint64_t(double(done - prev) / std::max(seg, 1e-9)),
                 "walks_per_s_total", uint64_t(double(done) / std::max(total, 1e-9)),
                 "bad_end", merged.bad_end, "bad_parity", merged.bad_parity,
-                "bad_row", merged.bad_row, "early_marks", merged.early_marks);
+                "bad_row", merged.bad_row, "early_marks", merged.early_marks,
+                "unhit", region_bits - distinct);
+
+        // the early exits: full coverage, or the solve_tail trigger
+        const uint64_t unhit = region_bits - distinct;
+        if (unhit == 0) {
+            full_coverage = true;
+            LOG_ALL("run: FULL COVERAGE at k", done,
+                    "- every compatible state is witnessed, no solves needed");
+            break;
+        }
+        if (config.solve_tail > 0 && unhit <= config.solve_tail) {
+            LOG_ALL("run: tail trigger - unhit", unhit, "<= solve_tail",
+                    config.solve_tail, "at k", done,
+                    "- collecting for the exact solve");
+            tail_unhit = CollectUnhit(devices[0], unhit);
+            break;
+        }
     }
 
     // ==================== the final cross check ====================
@@ -1671,10 +1770,19 @@ void RunSampling(const Prep& prep, const RunConfig& config) {
         }
         LOG_ALL("run: merge self test passed (0 flips)");
     }
-    LOG_ALL("run: done -", config.k, "walks,",
+    LOG_ALL("run: done -", done, "of", config.k, "walks,",
             uint64_t(totals.hits), "hits,", final_distinct, "distinct bits,",
             uint64_t(totals.bad_end + totals.bad_parity + totals.bad_row),
             "violations (all per device bitmap checks passed)");
+    if (config.solve_tail > 0 && tail_unhit.empty() && !full_coverage) {
+        LOG_WARNING("run: k", config.k, "reached with",
+                    region_bits - final_distinct,
+                    "unhit remaining (above --solve_tail",
+                    config.solve_tail,
+                    ") - raise --k, or the count has saturated (a floor:",
+                    "hub-compatible states too deep for the walk length)");
+    }
+    return tail_unhit;
 
     // ==================== the bitmap dump ====================
     // device 0's bitmap is the merged global bitmap after the loop

@@ -49,14 +49,26 @@ struct RunConfig {
     bool permute_index = false;
     uint64_t checkpoint_base = 1000000;
     int num_devices = 0;  // 0 = all gpus; the walk indices split contiguously
+    double sync_period_s = 300.0;  // the sync/merge cadence: segments sized
+                                   // to ~this many seconds of walking (the
+                                   // geometric checkpoints stay in the log
+                                   // while they are denser); 0 = only the
+                                   // geometric checkpoints
+    uint64_t solve_tail = 0;  // 0 = off; else stop the walk at the first sync
+                              // where the unhit count is <= this and return
+                              // the unhit idxs (the caller solves them)
     std::string dump_walks_path;
     uint64_t dump_walks_count = 0;
     std::string dump_bitmap_path;
 };
 
-// uploads the prep tables to the device and runs the checkpointed
-// sampling loop (incl. the requested dumps). Hard-exits on cuda errors
-// (a failed bitmap allocation suggests a smaller --region_div).
-void RunSampling(const Prep& prep, const RunConfig& config);
+// uploads the prep tables to the device and runs the sync/merge sampling
+// loop (incl. the requested dumps). Hard-exits on cuda errors (a failed
+// bitmap allocation suggests a smaller --region_div). Returns the unhit
+// idxs when the --solve_tail trigger fired (empty otherwise - full
+// coverage or k reached); the walks are a pure function of the walk index,
+// so the returned set is exact but WHICH sync point triggers is
+// timing-dependent (the segment boundaries follow the measured rate).
+std::vector<uint64_t> RunSampling(const Prep& prep, const RunConfig& config);
 
 }  // namespace edgecov

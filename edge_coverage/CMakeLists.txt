@@ -29,19 +29,41 @@ endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# the solver sources this tool reuses; settings.cpp is NOT linked (the tool
-# defines Settings::root_path itself and calls Settings::SetRootPath)
+# the solver sources this tool reuses - since the --solve_tail feature
+# edge_cov links the FULL solver (the exact searcher) and is the single
+# end-to-end executable: walk -> sync -> derive + solve the tail
 set(SOLVER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
 add_executable(edge_cov
     src/main.cpp
     src/prep.cpp
     src/self_test.cpp
+    src/solve_tail.cpp
     src/walk.cu
     ${SOLVER_DIR}/logger.cpp
+    ${SOLVER_DIR}/settings.cpp
+    ${SOLVER_DIR}/tablebase.cpp
+    ${SOLVER_DIR}/random_position.cpp
+    ${SOLVER_DIR}/thread_pool.cpp
+    ${SOLVER_DIR}/search.cpp
+    ${SOLVER_DIR}/leaf_search.cpp
+    ${SOLVER_DIR}/info.cpp
+    ${SOLVER_DIR}/duplicate_rotations.cpp
+    ${SOLVER_DIR}/transposition_table.cpp
     ${SOLVER_DIR}/rotation.cpp
     ${SOLVER_DIR}/corner.cpp
-    ${SOLVER_DIR}/duplicate_rotations.cpp
+    ${SOLVER_DIR}/joint.cpp
+    ${SOLVER_DIR}/position_input.cpp
+)
+
+target_compile_definitions(edge_cov PRIVATE USE_CUDA)
+
+target_sources(edge_cov PRIVATE
+    ${SOLVER_DIR}/corner.cu
+    ${SOLVER_DIR}/info.cu
+    ${SOLVER_DIR}/joint.cu
+    ${SOLVER_DIR}/leaf_search.cu
+    ${SOLVER_DIR}/tablebase.cu
 )
 
 target_include_directories(edge_cov PRIVATE
@@ -57,12 +79,13 @@ target_compile_options(edge_cov PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-Wall -Wextra --expt-extended-lambda -diag-suppress 68 -lineinfo>
 )
 
-# LTO inlines corner::Rotate into the prep loops (like the main build)
+# LTO inlines corner::Rotate into the prep loops and the search hot paths
+# (like the main build; CXX+CUDA now that edge_cov carries the solver)
 include(CheckIPOSupported)
-check_ipo_supported(RESULT ipo_supported OUTPUT ipo_error LANGUAGES CXX)
+check_ipo_supported(RESULT ipo_supported OUTPUT ipo_error LANGUAGES CXX CUDA)
 if(ipo_supported)
     set_property(TARGET edge_cov PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-    message(STATUS "LTO enabled (CXX)")
+    message(STATUS "LTO enabled for edge_cov (CXX+CUDA)")
 else()
     message(WARNING "LTO not supported: ${ipo_error}")
 endif()
@@ -134,6 +157,10 @@ target_include_directories(edge_search PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${PHMAP_DIR}
 )
+
+# edge_cov links the full solver since --solve_tail - it needs the phmap
+# include as well (the target is defined above, before PHMAP_DIR resolves)
+target_include_directories(edge_cov PRIVATE ${PHMAP_DIR})
 
 target_link_libraries(edge_search PRIVATE Threads::Threads)
 

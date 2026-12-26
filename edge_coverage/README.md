@@ -64,8 +64,11 @@ cmake -B build_edge -S edge_coverage && cmake --build build_edge -j
 Options (see `-h`): `--k --seed --x_slot --x_sym --walk_len --s_max
 --region_div --sampling alias|fused|rows|naive --interleave 1|2|4|8
 --row_bits 16|32 --no_early_marks --permute_index --filter_dup
---checkpoint_base --dump_walks <n> <file> --dump_bitmap <file>
+--checkpoint_base --sync_period --solve_tail --out
+--solve_bitmap <file> --n --skip --dump_walks <n> <file> --dump_bitmap <file>
 --dump_descent <file> --prep_cache <file|none> --root_path -l`.
+Unknown options pass through to the solver's Settings (they configure the
+tail solve: `--tb_depth`, `--tt_size`, `-t`, ...).
 
 ## The four sampling modes
 
@@ -240,7 +243,55 @@ donor drops below capacity and is re-queued as a consumer (a stale
 threshold double counts its window - the self test catches this at 33
 sigma, which is exactly what it is for).
 
-## Determinism
+## The auto-finish tail (`--solve_tail`, the single-executable mode)
+
+`--sync_period <s>` (default 300) restructures the sampling loop: the
+multi-gpu bitmaps MERGE and the unhit count is checked every ~s seconds of
+walking (the segment size follows the measured rate; the geometric
+doubling checkpoints stay in the log while they are denser than the
+period). With `--solve_tail <n>`, the run STOPS at the first sync where
+the unhit count drops to <= n, collects the unhit idxs from the merged
+bitmap (a device-side scan), frees the gpu, and solves them EXACTLY
+in-process - edge_cov links the full solver, so the whole close-a-slot
+workflow is one executable and **no bitmap file is written** (pass
+`--dump_bitmap` only when you want the cross-validation artifact).
+
+- **Direct runs** (X at corner distance 27): the unhit are X-slot states,
+  solved as-is.
+- **Hub runs** (X at distance < 27, e.g. the 26-hubs with `--walk_len 30`):
+  every unhit hub state is derived through each legal corner path of
+  length <= 31-walk_len to the distance-27 targets (the edge_search
+  `--hub` machinery, ported into `src/solve_tail.cpp`) and the candidates
+  are solved, deduped by (target, idx). The candidate set is a SUPERSET of
+  edge_search's bitmap-filtered set (extra solves are cheaper at tail
+  scale than keeping the bitmap alive) - complete for the proof.
+- The unhit count hitting 0 stops the run early too ("FULL COVERAGE", no
+  solves needed). Every sync prints a full `checkpoint:` line (with the
+  `unhit` count appended - the floor watch reads it directly); with the
+  unhit still ABOVE the threshold the run simply keeps walking (the
+  trigger is `unhit <= n`, never "solve everything remaining"), and if k
+  is exhausted first the run exits cleanly with the exact remaining
+  count in a warning (the floor diagnosis: raise --k or the count has
+  saturated).
+- `--out <file>` appends the per-position results (the same line format
+  as edge_search) + a depth histogram; the solver profile comes from the
+  passthrough options (`--tt_size` defaults to 2000, the deep-solve
+  profile).
+- `--solve_bitmap <file> [--n <count>] [--skip <count>]` runs the SAME
+  tail machinery OFFLINE on an existing bitmap (no walking) - the local
+  validation vehicle and the resume tool.
+- Timing note: WHICH sync point triggers is timing-dependent (the segment
+  boundaries follow the measured rate), so the exact set of solved-vs-
+  witnessed stragglers varies run to run - the union is a valid proof
+  either way (same class as the gpu work-splitting noise).
+
+Validated: the final counters at fixed k are bit-identical to the
+pre-change binary (the walks are index-pure; only the checkpoint cadence
+changed); `--solve_bitmap` reproduces edge_search's ground truths exactly
+(the 1922819 100runs bitmap's first unhit: idx 409025 depth 30 / idx
+441545 depth 31; the 26-hub test bitmap's derived targets 1922808,4 and
+1922809,0 with identical solutions).
+
 
 Each walk is a pure function of `(seed, walk index)`: a SplitMix64 stream
 seeded per walk index, exactly one draw per move. Checkpoints launch
