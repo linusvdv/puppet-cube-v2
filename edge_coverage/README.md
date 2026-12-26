@@ -283,6 +283,18 @@ unset bit):
   index range is structurally special (piece 0's slot dominates the
   leading Lehmer digits), so a depth histogram of the lowest indices
   is not representative.
+- `--count_only` verifies a bitmap in seconds WITHOUT the solver init:
+  counts the unhit positions and prints first/last/idx-sum - cross
+  check against the sampling run's `M - distinct` before a long search.
+- **Scanner bug (Dec 2026, found on a 100x-coverage bitmap)**: the old
+  `Next()` tested `word_ & mask_` - ALL remaining bits of the word at
+  once - so it only yielded unhit positions lying ABOVE their word's
+  highest set bit. Harmless on sparse bitmaps, but on a 99.99993%-full
+  bitmap it hid 39,691 of 40,253 candidates (a run solved only 562 -
+  valid solves, but a biased 1.4% subset). Fixed and gated: the idx
+  list is now sum-identical to an independent popcount scan of the
+  file; fully-set words skip in O(1) (the old bit-by-bit walk also
+  dominated the search runtime - ~380 of 448 s).
 - Solver options pass through (`--tb_depth`, `-t`, `-l`, `--use_cuda`,
   `--root_path`); `--tt_size` defaults to 2000 MB here (the deep-marathon
   profile - the 64 MB default can evict the solution path and OOM the
@@ -296,10 +308,11 @@ unset bit):
   identity permutation is even) - decode(0) is the (10 11) swap.
 - Validated end to end: solutions replay to solved through puppetpy, and
   the solver's own replay check (run with `-l extra`) reports no failures.
-- Measured (4070, tb 7): ~2.5 positions/s; the first 50 unhit positions of
-  the 490B bitmap are depths 29 (12) and 30 (38), first unhit idx = 127.
+- Measured (4070, tb 7): ~2.5 positions/s; ~8/s on an A100 (depth-30/31
+  candidates). The first true unhit of the 100x bitmap: idx 409,025
+  (depth 30), the second idx 441,545 (depth 31).
 - 4-way parallel on a multi-gpu box: run 4 processes with
-  `CUDA_VISIBLE_DEVICES=<g> --skip <g*2500> --n 2500` each (one solver per
+  `CUDA_VISIBLE_DEVICES=<g> --skip <g*10100> --n 10100` each (one solver per
   gpu; every process needs its own ~6.5 GB host tables + ~4 GiB VRAM).
 
 ## Files

@@ -61,6 +61,7 @@ struct Args {
     int region_div = 8;
     uint64_t skip = 0;  // skip the first s unhit positions (resume aid)
     uint64_t random_count = 0;  // solve a uniform RANDOM sample of this size
+    bool count_only = false;  // just count/verify the unhit, solve nothing
     std::string out_path;
 };
 
@@ -75,6 +76,9 @@ void PrintHelp() {
         "  --random <count>   solve a uniform RANDOM sample of the unhit\n"
         "                     positions instead of the first n (the low index\n"
         "                     range is structurally special - review point)\n"
+        "  --count_only       just count the unhit positions (no solver init,\n"
+        "                     no solves) - verify a bitmap against the run's\n"
+        "                     distinct counter before a long search\n"
         "  --x_slot <n>       the corner slot of X the bitmap was sampled with\n"
         "  --x_sym <n>        the corner sym of X\n"
         "  --region_div <d>   the bitmap's region fraction (default 8)\n"
@@ -164,41 +168,44 @@ public:
     // returns false at the end of the bitmap
     bool Next(uint64_t& idx) {
         for (;;) {
-            if (mask_ == 0) {
+            if (zeros_ == 0) {
                 if (!NextWord()) {
                     return false;
                 }
             }
-            const uint64_t bit = word_ & mask_;
-            const uint64_t value = base_ + uint64_t(std::countr_zero(mask_));
-            mask_ &= mask_ - 1;
-            if (bit == 0) {
-                idx = value;
-                return true;
-            }
+            const int pos = std::countr_zero(zeros_);
+            zeros_ &= zeros_ - 1;
+            idx = base_ + uint64_t(pos);
+            return true;
         }
     }
 
 private:
+    // reads words until one has an unset bit (fully set words are skipped
+    // in O(1) - the common case on a dense bitmap)
     bool NextWord() {
-        if (words_read_ * 64 >= region_bits_) {
-            return false;
+        for (;;) {
+            if (words_read_ * 64 >= region_bits_) {
+                return false;
+            }
+            uint64_t word = 0;
+            if (std::fread(&word, sizeof(uint64_t), 1, file_) != 1) {
+                return false;
+            }
+            base_ = words_read_ * 64;
+            words_read_++;
+            zeros_ = ~word;
+            if (zeros_ != 0) {
+                return true;
+            }
         }
-        if (std::fread(&word_, sizeof(uint64_t), 1, file_) != 1) {
-            return false;
-        }
-        base_ = words_read_ * 64;
-        words_read_++;
-        mask_ = ~0ULL;
-        return true;
     }
 
     std::FILE* file_ = nullptr;
     uint64_t region_bits_ = 0;
     uint64_t words_read_ = 0;
     uint64_t base_ = 0;
-    uint64_t word_ = 0;
-    uint64_t mask_ = 0;
+    uint64_t zeros_ = 0;  // the unset bits of the current word, consumed LSB up
 };
 
 }  // namespace
@@ -265,6 +272,8 @@ int main(int argc, char* argv[]) {
             args.region_div = int(value);
         } else if (opt == "--out") {
             args.out_path = need_value("--out");
+        } else if (opt == "--count_only") {
+            args.count_only = true;
         } else {
             solver_args.push_back(opt);
         }
@@ -272,6 +281,48 @@ int main(int argc, char* argv[]) {
     if (args.bitmap_path.empty()) {
         PrintHelp();
         return 1;
+    }
+
+    // ==================== the bitmap ====================
+    // (before the solver init: --count_only answers without loading any
+    // tables - the scanner needs only the file and region_bits)
+    const uint64_t region_bits = edgecov::kEdgeStates / uint64_t(args.region_div);
+    {
+        std::error_code ec;
+        const uintmax_t size = std::filesystem::file_size(args.bitmap_path, ec);
+        if (ec || size != region_bits / 8) {
+            LOG_CRITICAL("bitmap size", ec ? 0 : uint64_t(size),
+                         "does not match region 1/", args.region_div, "(",
+                         region_bits / 8, "bytes expected)");
+        }
+    }
+
+    if (args.count_only) {
+        UnhitScanner scanner(args.bitmap_path, region_bits);
+        uint64_t count = 0;
+        uint64_t first = 0;
+        uint64_t last = 0;
+        unsigned long long sum = 0;
+        uint64_t idx = 0;
+        const double t0 = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+        while (scanner.Next(idx)) {
+            if (count == 0) {
+                first = idx;
+            }
+            last = idx;
+            sum += idx;
+            count++;
+        }
+        const double t1 = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+        std::cout << "[count_only] " << count << " unhit positions in "
+                  << args.bitmap_path << " - first " << first << " - last "
+                  << last << " - idx sum " << sum << " (" << t1 - t0
+                  << " s scan)" << std::endl;
+        return 0;
     }
 
     // ==================== the solver init (main.cpp's sequence) ====================
@@ -331,18 +382,7 @@ int main(int argc, char* argv[]) {
 #endif
     LOG_INFO("solver initialized");
 
-    // ==================== the bitmap + X ====================
-    const uint64_t region_bits = edgecov::kEdgeStates / uint64_t(args.region_div);
-    {
-        std::error_code ec;
-        const uintmax_t size = std::filesystem::file_size(args.bitmap_path, ec);
-        if (ec || size != region_bits / 8) {
-            LOG_CRITICAL("bitmap size", ec ? 0 : uint64_t(size),
-                         "does not match region 1/", args.region_div, "(",
-                         region_bits / 8, "bytes expected)");
-        }
-    }
-
+    // ==================== the prep + solve setup ====================
     // parity_x (and a solved -> X descent as a by-product) from the corner
     // module; s_max 0 keeps this to the bfs + one dp pass (~1.5 s)
     edgecov::PrepConfig prep_config;
