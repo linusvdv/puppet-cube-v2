@@ -46,6 +46,7 @@ struct Args {
     bool self_test = false;
     double sync_period = 300.0;  // the sync/merge cadence in seconds
     uint64_t solve_tail = 0;     // stop + solve exactly when unhit <= this
+    bool solve_tail_self = false;  // solve the unhit at X itself (hub runs)
     std::string out_path;        // the tail results file ("" = stdout only)
     std::string solve_bitmap;    // offline mode: solve a bitmap file's unhit
     int64_t n = -1;              // offline mode: solve at most the first n
@@ -111,6 +112,15 @@ void PrintHelp() {
         "                         derive them through the corner paths to the\n"
         "                         distance-27 targets and solve the candidates.\n"
         "                         Capped at 1e6\n"
+        "  --solve_tail_self      with --solve_tail on a HUB run: solve the\n"
+        "                         unhit at X ITSELF (prove X's own corner\n"
+        "                         state: witnessed <= walk_len + solved tail)\n"
+        "                         instead of deriving to the d27 targets. The\n"
+        "                         solved depths close the images at corner\n"
+        "                         states within L <= 31 - depth moves of X\n"
+        "                         (farther targets keep those images open -\n"
+        "                         the default derivation is the complete\n"
+        "                         variant for them)\n"
         "  --out <file>           append the tail's solve results to this file\n"
         "  --solve_bitmap <f>     OFFLINE mode: no walking - scan a bitmap\n"
         "                         file's unhit positions and solve them (the\n"
@@ -351,7 +361,8 @@ int RunOfflineTail(const Args& args,
                 "of the remaining (skipped", skipped, ")");
     }
     edgecov::RunSolveTail(prep, args.walk_len, args.region_div, unhit,
-                          solver_args, argv0, args.out_path);
+                          solver_args, argv0, args.out_path,
+                          args.solve_tail_self, args.n < 0);
     return 0;
 }
 
@@ -492,6 +503,8 @@ int main(int argc, char* argv[]) {
                 LOG_CRITICAL("--solve_tail is capped at 1e6 (got",
                              args.solve_tail, ") - raise --k instead");
             }
+        } else if (opt == "--solve_tail_self") {
+            args.solve_tail_self = true;
         } else if (opt == "--out") {
             args.out_path = need_value("--out");
         } else if (opt == "--solve_bitmap") {
@@ -660,7 +673,8 @@ int main(int argc, char* argv[]) {
     std::vector<uint64_t> tail = edgecov::RunSampling(prep, run_config);
     if (!tail.empty()) {
         edgecov::RunSolveTail(prep, args.walk_len, args.region_div, tail,
-                              solver_args, argv[0], args.out_path);
+                              solver_args, argv[0], args.out_path,
+                              args.solve_tail_self, /*tail_complete=*/true);
     } else if (args.solve_tail > 0) {
         LOG_WARNING("no tail triggered - either full coverage (see the",
                     "run log) or k was reached with the unhit count still",

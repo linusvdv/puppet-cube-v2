@@ -19,8 +19,16 @@ struct TailResult {
 // making edge_cov the single end-to-end executable: walk -> sync -> when
 // the unhit count drops below --solve_tail, stop and solve exactly.
 //
-// Direct mode (X at corner distance >= 27): every unhit idx is a state of
-// X's own slot - solved as-is.
+// Direct mode (X at corner distance >= 27, or tail_self): every unhit idx
+// is a state of X's own slot - solved as-is. With tail_self on a HUB run
+// this PROVES X's own corner state: every compatible state is then either
+// witnessed (<= walk_len) or solved (depth known, <= 31 or a new record).
+// Closure note: a solved unhit state with depth d' closes the images at
+// corner states within L moves of X only for L <= 31 - d' (the image is
+// solved by path + solution, length L + d'); the report states up to
+// which level the targets are fully closed. The unhit depths also
+// diagnose the floor's true composition (>= walk_len+1 by the witness
+// argument, but shallow no-walk states would show up here too).
 //
 // Hub mode (X at distance < 27, e.g. the 26-hubs): every unhit hub state
 // is mapped through each legal corner path of length <= 31 - walk_len to
@@ -38,6 +46,7 @@ struct TailResult {
 TailResult RunSolveTail(const Prep& prep, int walk_len, int region_div,
                         const std::vector<uint64_t>& unhit,
                         const std::vector<std::string>& solver_args,
-                        const char* argv0, const std::string& out_path);
+                        const char* argv0, const std::string& out_path,
+                        bool tail_self = false, bool tail_complete = true);
 
 }  // namespace edgecov

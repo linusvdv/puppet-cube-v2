@@ -177,3 +177,45 @@ if(ipo_supported_search)
 else()
     message(WARNING "LTO not supported for edge_search: ${ipo_error_search}")
 endif()
+
+# ===========================================
+# depth_dist: optimal depth of uniformly sampled positions per corner
+# heuristic value (the god's number shape study) - links the full solver
+# ===========================================
+
+add_executable(depth_dist
+    src/depth_dist.cpp
+    ${SOLVER_CORE_SOURCES}
+)
+
+target_compile_definitions(depth_dist PRIVATE USE_CUDA)
+
+target_sources(depth_dist PRIVATE
+    ${SOLVER_DIR}/corner.cu
+    ${SOLVER_DIR}/info.cu
+    ${SOLVER_DIR}/joint.cu
+    ${SOLVER_DIR}/leaf_search.cu
+    ${SOLVER_DIR}/tablebase.cu
+)
+
+target_include_directories(depth_dist PRIVATE
+    src
+    ${SOLVER_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${PHMAP_DIR}
+)
+
+target_link_libraries(depth_dist PRIVATE Threads::Threads)
+
+target_compile_options(depth_dist PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -g>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Wall -Wextra --expt-extended-lambda -diag-suppress 68 -lineinfo>
+)
+
+check_ipo_supported(RESULT ipo_supported_dd OUTPUT ipo_error_dd LANGUAGES CXX CUDA)
+if(ipo_supported_dd)
+    set_property(TARGET depth_dist PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    message(STATUS "LTO enabled for depth_dist (CXX+CUDA)")
+else()
+    message(WARNING "LTO not supported for depth_dist: ${ipo_error_dd}")
+endif()

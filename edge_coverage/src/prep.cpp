@@ -262,6 +262,30 @@ void BuildFilteredRows(Prep& prep) {
         levels[prep.dist[old]].push_back(nu);
     }
 
+    // the level-2 kill bits: for each usable combo v and each unprimed FACE
+    // move m, whether the equivalent (m',m') is legal from where a self-pair
+    // (m,m) entering v would have started (Rotate(v, m^1)). The row for an
+    // incoming move L = m then masks the m continuation - only one of
+    // 2xR / 2xR' counts as clean (they have the same net effect: quarter
+    // turns have order 4). The slices (M, E, S) already kill (m,m) via the
+    // dup table. Measured on the 27-slots: this removes ~69% of the clean
+    // 31-paths (the extra-clean share of all paths is 1.42% vs 4.56%).
+    std::vector<uint8_t> kill6(num_new, 0);
+    ParallelFor(num_new, 4096, [&](uint64_t lo, uint64_t hi) {
+        for (uint64_t i = lo; i < hi; i++) {
+            const uint32_t old = prep.old_of_new[uint32_t(i)];
+            for (int m = 0; m < 12; m += 2) {
+                uint32_t s2 = old / corner::kNumSym;
+                uint8_t y2 = uint8_t(old % corner::kNumSym);
+                if (corner::Rotate(s2, y2, uint8_t(m ^ 1)) &&
+                    corner::Rotate(s2, y2, uint8_t(m ^ 1)) &&
+                    corner::Rotate(s2, y2, uint8_t(m ^ 1))) {
+                    kill6[uint32_t(i)] |= uint8_t(1) << (m >> 1);
+                }
+            }
+        }
+    });
+
     // F[(s * num_new + nu) * kNumLast + L]
     std::vector<double> f(size_t(s_max + 1) * num_new * kNumLast, 0.0);
     prep.rows16_f.assign(size_t(num_new) * (s_max + 1) * kNumLast * 18, 0);
@@ -305,9 +329,14 @@ void BuildFilteredRows(Prep& prep) {
                     }
                     // the 19 masked rows
                     for (int l = 0; l < kNumLast; l++) {
+                        // the level-2 kill: in row l (incoming move l), the
+                        // self-pair continuation m == l dies when the
+                        // equivalent (l',l') is legal from the pair start
+                        const bool kill_self = l < 12 && (l & 1) == 0 &&
+                                               ((kill6[nu] >> (l >> 1)) & 1);
                         double total = 0;
                         for (int rot = 0; rot < kNumRot; rot++) {
-                            if (!dup_mask[l][rot]) {
+                            if (!dup_mask[l][rot] && !(kill_self && rot == l)) {
                                 total += w[rot];
                             }
                         }
@@ -323,14 +352,15 @@ void BuildFilteredRows(Prep& prep) {
                              size_t(l)) *
                             18;
                         for (int m = 0; m < kNumRot; m++) {
-                            if (!dup_mask[l][m]) {
+                            if (!dup_mask[l][m] && !(kill_self && m == l)) {
                                 acc += w[m];
                             }
                             const uint32_t q = uint32_t(
                                 std::lround(acc * 65535.0 / total));
                             prep.rows16_f[base + m] =
                                 uint16_t(std::min(q, 65535u));
-                            if (w[m] > 0 && !dup_mask[l][m] && q == q_prev) {
+                            if (w[m] > 0 && !dup_mask[l][m] &&
+                                !(kill_self && m == l) && q == q_prev) {
                                 zr_moves.fetch_add(1,
                                                    std::memory_order_relaxed);
                             }
@@ -622,7 +652,7 @@ namespace {
 constexpr char kCacheMagic[4] = {'E', 'C', 'P', 'C'};
 // v2: the duplicate-filtered preps (reserved = the filter flag, flags bit 3
 // = rows16_f, scalars gain f_solved[8]); v1 files simply regenerate
-constexpr uint32_t kCacheVersion = 2;
+constexpr uint32_t kCacheVersion = 3;
 
 struct CacheHeader {
     char magic[4];

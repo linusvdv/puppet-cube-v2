@@ -96,6 +96,20 @@ void EnumerateWalks(uint32_t x_slot, uint8_t x_sym, int walk_len,
                             break;
                         }
                     }
+                    // the level-2 rule: only one of 2xR / 2xR' counts - the
+                    // self-pair (m,m) dies when the equivalent (m',m') is
+                    // legal from where the pair starts (stack[i-1])
+                    for (int i = 1; i < walk_len && clean; i++) {
+                        const uint8_t m = moves[i];
+                        if (moves[i - 1] == m && (m & 1) == 0 && m < 12) {
+                            uint32_t s2 = stack[i - 1].slot;
+                            uint8_t y2 = stack[i - 1].sym;
+                            if (corner::Rotate(s2, y2, uint8_t(m ^ 1)) &&
+                                corner::Rotate(s2, y2, uint8_t(m ^ 1))) {
+                                clean = false;
+                            }
+                        }
+                    }
                 }
                 if (clean) {
                     total_paths++;

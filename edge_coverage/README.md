@@ -110,11 +110,30 @@ a positive sampled weight). The exact sampler cannot get stuck; states
 whose 31-paths are all dirty (the shallow classes) simply never get
 witnessed and end up as solvable unhit candidates instead.
 
+**The level-2 rule (Dec 2026)**: the clean measure additionally excludes
+the self-pair `(m,m)` — m an unprimed FACE move — whenever the equivalent
+`(m',m')` is legal from where the pair starts (only one of 2xR / 2xR'
+counts; the two sequences have the same net effect since quarter turns
+have order 4; the slices M/E/S already kill `(m,m)` via the dup table).
+Implemented as a per-combo kill bit folded into the same row masks — the
+kernel is UNCHANGED. Measured exactly on the 48 distance-27 slots
+(`statistics/corner27_paths.cpp`): the "extra-clean" universe is 31.2%
+of the clean paths (1.42% of all paths vs 4.56%), i.e. the clean measure
+still triple-counts 180-degree turns. Validated: the filtered self test
+enumerates 92 extra-clean walks of length 5 to X' (was 107) and the DP
+matches; `F[solved][s_max]` reproduces the exact integers (e.g. slot
+1922819: 552,986,430,112,808). CAVEAT: unlike the dup table this rule is
+NOT a proven witness scheme — a run like R,R,R dies without a clean
+same-length replacement (R'R'R contains the inverse pair), so the unhit
+floor may grow beyond the shallow all-dirty classes; watch the unhit
+trajectory on a known slot (1922808/1922819 reached 0 unhit under the
+old measure) before committing campaign runs.
+
 Costs: the alias rows grow 19x (~891 MB device) and leave L2 —
 measured **8.2-9.1e8 walks/s** on the 4070 (1.6-1.8x slower than the
 unfiltered 1.5e9; the A100's 2 TB/s HBM should suffer less). The
 `fused`/`rows`/`naive` modes stay unfiltered. The prep cache version
-bumped to 2 (old caches regenerate in ~3 s).
+bumped to 3 (old caches regenerate in ~3 s).
 
 **Local A/B (k=1e12, region 1/8, equal seed, 4070)**: unhit
 11.12e9 filtered vs 21.90e9 unfiltered — **half the unhit at equal
@@ -265,6 +284,18 @@ workflow is one executable and **no bitmap file is written** (pass
   are solved, deduped by (target, idx). The candidate set is a SUPERSET of
   edge_search's bitmap-filtered set (extra solves are cheaper at tail
   scale than keeping the bitmap alive) - complete for the proof.
+- **`--solve_tail_self`** (hub runs): solve the unhit at X ITSELF instead
+  of deriving - this PROVES X's own corner state (every compatible state
+  is then witnessed <= walk_len or solved exactly; a depth-32 anywhere
+  would surface here). Closure semantics: a solved unhit state with depth
+  d' closes the images at corner states within L <= 31-d' moves of X
+  (image = path + solution, length L + d'); the report prints the d27
+  combos per level around X and up to which level the images are closed -
+  the L > 31-d' targets keep those images open (the default derivation is
+  the complete variant for them). The solved depths also diagnose the
+  floor's true composition. The offline `--solve_bitmap` path accepts the
+  flag too (with `--n` capping, the report says SUBSET - the "slot is
+  closed" claim needs ALL the unhit, which the in-run trigger guarantees).
 - The unhit count hitting 0 stops the run early too ("FULL COVERAGE", no
   solves needed). Every sync prints a full `checkpoint:` line (with the
   `unhit` count appended - the floor watch reads it directly); with the
@@ -435,6 +466,59 @@ unset bit):
 - 4-way parallel on a multi-gpu box: run 4 processes with
   `CUDA_VISIBLE_DEVICES=<g> --skip <g*10100> --n 10100` each (one solver per
   gpu; every process needs its own ~6.5 GB host tables + ~4 GiB VRAM).
+
+## The depth distribution per corner heuristic (depth_dist)
+
+`depth_dist` links the full solver and answers a different question than the
+walk machinery: **how does the optimal depth distribute over the corner
+heuristic value h?** For every corner distance h (0..27) it picks ONE
+representative corner combo — the smallest slot at distance h with its
+smallest live sym, deterministic across runs — and solves n positions of
+that combo with UNIFORMLY random edge arrangements (the same idx space the
+walker samples: parity-matched permutations, even marker sum, every such
+position is solvable). Every solution is replay-verified in-tool.
+
+```bash
+./build_edge/bin/depth_dist --n 2000            # the full run
+./build_edge/bin/depth_dist --n 100             # a quick test
+python3 edge_coverage/tools/depth_dist_plot.py  # table + png from the tsv
+```
+
+- The point: the empirical shape of `max(depth | h)` — the god's-number
+  argument. If the total maximum is driven by the corner antipodes (h=27),
+  `max(depth | h)` falls with h; if low-h states also reach deep (corners
+  solved, edges scrambled), the corner bound alone can never close the
+  proof.
+- The startup runs a BFS over all 11.5M corner combos from solved and
+  hard-checks that the BFS distance IS the production corner heuristic on
+  every live combo, that exactly 11,382,336 combos are reachable, and that
+  the campaign reference combo (1922819, 0) has distance 27 and parity 1.
+  The representatives and per-h combo counts go to
+  `<out>.meta.tsv` (derived, rewritten every run).
+- Results APPEND to `edge_coverage/depth_dist/results.tsv` and the run
+  RESUMES: the per-h sample sequence is a pure function of `--seed`, a
+  restarted run regenerates it and skips the done prefix — a `--n 100`
+  test run is a strict prefix of the later `--n 2000` full run (the
+  TSV records sample indices; the plot script dedupes).
+- Solver defaults: `-l warning`, `--tt_size 256` (4x the marathon default -
+  enough headroom for the deep-solve reconstruction, keeps the per-solve
+  TT clear at ~20 ms), `--tb_depth` = the deepest tablebase on disk (8
+  when tablebase_8.bin exists). All overridable via passthrough.
+- Costs are INVERTED vs the campaign: deep-h rows are cheap (the joint
+  heuristic is tight at the antipode), LOW-h rows are expensive (corner
+  h ~ 0-8 means true depths of 15-20 with a weak heuristic bound - single
+  solves can take seconds). Budget accordingly.
+
+Results (Dec 30: h 0 and 20-27 at 4k samples, h 1-19 at 2k, 74000 solves,
+~4.4 h, 0 replay failures): overall max depth **30** (at h=26 and h=27);
+the overhead `max - h` falls from **18 at h=0** (corners solved, random
+edges -> depth ~16, min 11) through 5 at h 18-21 to **h+4 at h 22-26**
+(h=27: max 30 in 4k samples, no d31 - consistent with the known
+~33/200k rate; the true h=27 max is 31). Median depth rises smoothly
+16 -> 30. The >= 29 tail exists only at h >= 25: the deep tail - and
+therefore god's number - is a corner-antipode phenomenon, which is what
+makes the per-slot coverage campaign at h=27 the right closing argument.
+See `depth_dist.md` / `depth_dist.png` next to the results tsv.
 
 ## Files
 

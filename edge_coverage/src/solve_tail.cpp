@@ -73,7 +73,8 @@ State StateOfIdx(uint64_t idx, uint32_t x_slot, uint8_t x_sym, uint32_t parity_x
 TailResult RunSolveTail(const Prep& prep, int walk_len, int region_div,
                         const std::vector<uint64_t>& unhit,
                         const std::vector<std::string>& solver_args,
-                        const char* argv0, const std::string& out_path) {
+                        const char* argv0, const std::string& out_path,
+                        bool tail_self, bool tail_complete) {
     TailResult result;
     const double t0 = NowSec();
     if (unhit.empty()) {
@@ -169,17 +170,110 @@ TailResult RunSolveTail(const Prep& prep, int walk_len, int region_div,
         }
     };
 
-    if (prep.dist_solved >= 27 || 31 - walk_len <= 0) {
-        // ==================== direct mode ====================
-        // the unhit are states of X's own slot
-        LOG_INFO("solve tail: DIRECT -", unhit.size(),
-                 "unhit states of X = (", prep.x_slot, ",", int(prep.x_sym),
-                 ")");
+    if (prep.dist_solved >= 27 || 31 - walk_len <= 0 || tail_self) {
+        // ==================== direct / self mode ====================
+        // the unhit are states of X's own slot, solved as-is. On a hub run
+        // (--solve_tail_self) this PROVES X's own corner state: witnessed
+        // (<= walk_len) + solved tail. A solved depth d' closes the images
+        // at corner states within L <= 31 - d' moves of X (the image is
+        // path + solution, length L + d') - farther targets keep those
+        // images unclosed (the hub-mode derivation is the complete variant
+        // for them).
+        LOG_INFO("solve tail:", tail_self ? "SELF" : "DIRECT", "-",
+                 unhit.size(), "unhit states of X = (", prep.x_slot, ",",
+                 int(prep.x_sym), ")");
         for (uint64_t idx : unhit) {
             SolveState(StateOfIdx(idx, prep.x_slot, prep.x_sym, prep.parity_x),
                        "idx " + std::to_string(idx) + " ");
         }
         result.candidates = unhit.size();
+        if (tail_self && prep.dist_solved < 27 && result.max_depth >= 0) {
+            // what the tail proves, precisely: X's own slot is closed, and
+            // the images are closed up to level 31 - max_depth. Count the
+            // d27 combos per level around X for the closure report.
+            const int reach = 31 - walk_len;
+            const uint32_t n_combos = corner::kNumSlots * corner::kNumSym;
+            std::vector<uint8_t> cdist(n_combos, 0xFF);
+            {
+                std::vector<uint32_t> frontier{0};
+                cdist[0] = 0;
+                for (int level = 0; !frontier.empty(); level++) {
+                    std::vector<uint32_t> next;
+                    for (uint32_t v : frontier) {
+                        for (int r = 0; r < 18; r++) {
+                            uint32_t s = v / 6;
+                            uint8_t y = uint8_t(v % 6);
+                            if (!corner::Rotate(s, y, uint8_t(r))) {
+                                continue;
+                            }
+                            const uint32_t u = s * 6 + y;
+                            if (cdist[u] == 0xFF) {
+                                cdist[u] = uint8_t(level + 1);
+                                next.push_back(u);
+                            }
+                        }
+                    }
+                    frontier = std::move(next);
+                }
+            }
+            const int closed_level = std::min(reach, 31 - result.max_depth);
+            std::vector<uint64_t> per_level(reach + 1, 0);
+            std::vector<std::set<uint32_t>> per_level_slots(reach + 1);
+            {
+                std::vector<uint32_t> frontier{prep.x_slot * 6 + prep.x_sym};
+                std::set<uint32_t> seen{frontier.front()};
+                for (int level = 0; level < reach && !frontier.empty();
+                     level++) {
+                    std::vector<uint32_t> next;
+                    for (uint32_t v : frontier) {
+                        for (int r = 0; r < 18; r++) {
+                            uint32_t s = v / 6;
+                            uint8_t y = uint8_t(v % 6);
+                            if (!corner::Rotate(s, y, uint8_t(r))) {
+                                continue;
+                            }
+                            const uint32_t u = s * 6 + y;
+                            if (seen.insert(u).second) {
+                                next.push_back(u);
+                                if (cdist[u] == 27) {
+                                    per_level[level + 1]++;
+                                    per_level_slots[level + 1].insert(u / 6);
+                                }
+                            }
+                        }
+                    }
+                    frontier = std::move(next);
+                }
+            }
+            std::cout << "[solve_tail] SELF mode: X = (" << prep.x_slot << ","
+                      << int(prep.x_sym) << ") at corner distance "
+                      << prep.dist_solved << " - ";
+            if (tail_complete) {
+                std::cout << "X's own slot is CLOSED: "
+                          << "every compatible state is witnessed (<= "
+                          << walk_len << ") or solved (max depth "
+                          << result.max_depth << ")";
+            } else {
+                std::cout << "SUBSET (not all unhit solved) - max solved "
+                             "depth "
+                          << result.max_depth
+                          << "; the slot is closed only if these are all "
+                             "the unhit";
+            }
+            std::cout << std::endl;
+            std::cout << "[solve_tail] the solved tail closes the images at "
+                      << "corner states within L <= 31 - max_depth = "
+                      << closed_level << " moves of X; d27 combos per level:";
+            for (int l = 1; l <= reach; l++) {
+                std::cout << " L" << l << ": " << per_level[l] << " ("
+                          << per_level_slots[l].size() << " slots)";
+                if (l > closed_level) {
+                    std::cout << " [images of the " << unhit.size()
+                              << " tail states NOT closed]";
+                }
+            }
+            std::cout << std::endl;
+        }
     } else {
         // ==================== hub mode (mirrors search_unhit.cpp) ====================
         // every unhit hub state maps through each legal corner path of
